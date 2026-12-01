@@ -15,7 +15,7 @@ Crosswalk **informativo** (não normativo) do conector de referência
 | Destino | `Unit`, `Property`, `MediaAsset[]` + recibo bruto (`RawReceiver`) |
 | `source_system` | `zap_vivareal` (default), `olx` ou `xml_generic` -> `trust_tier` **5** (`xml_feed`) |
 | Estado inicial | `audit.record_state = "draft"`, `version = 1`, `created_by = "zap_xml_connector"` |
-| Verificado em | 2026-12-01, contra o commit `5ca1228` (remediação M1-M6), **lendo** `zap-xml-mapper.ts`, `generic-csv-mapper.ts` e os testes `E4-06`, `E4-07`, `E4-10` de `tests/types/runtime-hardening.test.ts`. A versão anterior deste texto descrevia o commit `5411f62`. Os exemplos numéricos da seção de lacunas não foram reexecutados nesta revisão |
+| Verificado em | 2026-12-01, contra o commit `b253ca4` (Onda 2), **lendo** `zap-xml-mapper.ts`, `generic-csv-mapper.ts` e os testes `E4-06`, `E4-07`, `E4-10`, `R4-04` e `R4-08` de `tests/types/runtime-hardening.test.ts`, e o diff dos mapeadores entre `5ca1228` e `b253ca4`. A versão anterior deste texto descrevia o commit `5ca1228`. Os exemplos numéricos da seção de lacunas não foram reexecutados nesta revisão |
 | Licença deste texto | CC BY 4.0 (`licenses/APPLICABILITY.md`) |
 
 > **Fonte dos nomes de tag.** As tags do dialeto (a) são as exercitadas pelos
@@ -28,14 +28,26 @@ Crosswalk **informativo** (não normativo) do conector de referência
 ## Segmentação e leitura do feed
 
 `ZapXMLMapper.splitXmlItems` extrai blocos `<Listing>`. Se não houver nenhum,
-tenta `<Imovel>` e depois `<Property>`. A leitura dos campos usa um **scanner
-XML linear próprio**, não expressões regulares: CDATA e entidades são
-decodificados uma única vez, XML hostil é analisado (ou rejeitado) em tempo
-linear e feeds acima do limite de tamanho são recusados (teste `E4-10`).
+tenta `<Imovel>` e depois `<Property>`. Cada item sai com o **próprio elemento**
+(`<Listing id="...">...</Listing>`), o que preserva os atributos; `id`, `codigo`,
+`code` ou `externalid` do elemento servem de código quando nenhuma tag de código
+existe. Prefixos de namespace são descartados (`ns:Listing` -> `listing`). A
+leitura dos campos usa um **scanner XML linear próprio**, não expressões
+regulares: CDATA e entidades são decodificados uma única vez, XML hostil é
+analisado (ou rejeitado) em tempo linear e feeds acima do limite de tamanho são
+recusados (teste `E4-10`).
+
+Feed ou item malformado (tag sem `>`, fechamento órfão, elementos não fechados,
+como num download truncado) **não é mais silencioso**: `splitXmlItemsWithDiagnostics`
+devolve os diagnósticos, `mapXmlItem` acrescenta o aviso
+`xml_malformed:<código>`, e `strict: true` lança `XmlInputError` (teste `R4-08`).
 
 A busca por tag é **em profundidade**: a primeira ocorrência da tag em qualquer
-nível do item vence, sem considerar o bloco que a contém. Isso é relevante para
-as lacunas Z5 e Z6.
+nível do item vence, sem considerar o bloco que a contém, **exceto** dentro de
+blocos de contato e financiamento (`ContactInfo`, `Contact`, `Contato`,
+`Anunciante`, `Advertiser`, `Corretor`, `Broker`, `Imobiliaria`, `Financiamento`,
+`Financing`), nos quais a busca de campos do imóvel não desce (teste `R4-08/R4-14`).
+Isso continua relevante para as lacunas Z5 e Z6.
 
 ## Campos (primeira tag encontrada vence, na ordem listada)
 
@@ -45,10 +57,10 @@ as lacunas Z5 e Z6.
 | `Property.external_ids[]` | idem | `{ namespace: <source_system>, key: "code", value }`. |
 | `Unit.property_type` | `TipoImovel`, `PropertyType`, `Tipo` | `classifyPropertyType` (vocabulário compartilhado com o CSV e a Kenlo, sem acento, por frase). Ausente ou sem sinônimo reconhecido -> **`other`**, com o aviso `property_type_unrecognized`. Ver Z8. |
 | `Property.transaction_type` | `TransactionType`, `Finalidade`, `TipoNegocio` | `classifyTransactionType`: `For Rent`/`loca`/`aluguel` -> `rent`; venda e locação juntas -> `sale_rent`; `temporada` -> `season_rent`; venda -> `sale`. Ausente ou desconhecido -> `sale`, sem aviso. |
-| `Property.property_status` | `Status`, `StatusImovel`, `Situacao` | `classifyPropertyStatus`: ausente -> `available`; presente e desconhecido -> `draft`. |
+| `Property.property_status` | `Status`, `StatusImovel`, `Situacao` | `classifyPropertyStatus`: ausente -> `available`; presente e desconhecido -> `draft`, com o aviso `status_unrecognized`. |
 | `Property.headline` | `Title`, `Titulo` | Ausente -> `"Imóvel em <bairro, cidade ou 'local não informado'>"`. |
 | `Property.summary` | `Description`, `Descricao` | Ausente -> `null`. |
-| `Property.asking_price` | `PrecoVenda`, `ValorVenda`, `Price`, `ListPrice`, `SalePrice` | `parseBRLToCentavos` -> `Money` em centavos. O atributo `currency`/`moeda` do nó aceita `BRL`/`R$`, `USD` e `EUR`; outra moeda gera o aviso `price_currency_unsupported:<moeda>` e o preço fica ausente. |
+| `Property.asking_price` | `PrecoVenda`, `ValorVenda`, `Price`, `ListPrice`, `SalePrice` | `parseBRLToCentavos` -> `Money` em centavos. O atributo `currency`/`moeda` do nó aceita `BRL`/`R$`, `USD` e `EUR`; outra moeda gera o aviso `price_currency_unsupported:<moeda>` e o preço fica ausente. Preço de venda ou locação **zero** não vira anúncio por R$ 0: o preço fica ausente com o aviso `price_zero` (condomínio e IPTU aceitam zero; teste `R4-04`). |
 | `Property.rent_price` | `PrecoLocacao`, `ValorLocacao`, `RentPrice`, `RentalPrice` | Idem. |
 | `Unit.condo_fee` | `ValorCondominio`, `CondoFee`, `TaxaCondominio`, `PropertyAdministrationFee` | `parseBRLToCentavos`. |
 | `Unit.iptu_annual` | `ValorIPTU`, `IPTU`, `PropertyTax`, `YearlyTax` | Idem; assume valor anual. |
@@ -84,12 +96,14 @@ as lacunas Z5 e Z6.
 
 ## Lacunas restantes
 
-Estas lacunas **continuam verdadeiras** em `5ca1228`. Z5 e Z6 foram avaliadas por
-leitura do código e **não** foram reexecutadas.
+Estas lacunas **continuam verdadeiras** em `b253ca4`. Z5 e Z6 foram avaliadas por
+leitura do código e **não** foram reexecutadas. Z5 ficou **mais estreita** na
+Onda 2: blocos de contato, corretor e financiamento deixaram de contribuir com
+campos do imóvel.
 
 | # | Lacuna | Detalhe | Mitigação recomendada |
 |---|---|---|---|
-| Z5 | Endereço VRSync em bloco não é interpretado como bloco. | `<Street>` e `<StreetNumber>` aninhados em `<Address>` são encontrados pela busca em profundidade, mas o bloco `<Address>` em si não é lido, e a **primeira** `<Street>` do item vence, mesmo vinda de outro bloco (por exemplo, o de um corretor). | Conferir o layout do feed ou normalizar o item antes do mapper. |
+| Z5 | Endereço VRSync em bloco não é interpretado como bloco. | `<Street>` e `<StreetNumber>` aninhados em `<Address>` são encontrados pela busca em profundidade, mas o bloco `<Address>` em si não é lido, e a **primeira** `<Street>` do item vence, mesmo vinda de outro bloco que não esteja na lista de contato/financiamento da seção "Segmentação e leitura do feed" (um bloco de corretor ou anunciante, por exemplo, já é ignorado). | Conferir o layout do feed ou normalizar o item antes do mapper. |
 | Z6 | Características VRSync não são distinguidas por tag. | Toda folha dentro de `Features`/`Caracteristicas` vira característica, qualquer que seja a tag. Folhas que não são características (contadores, por exemplo) entram na lista. | Revisar `features` na fila `pending_change` ou filtrar o bloco antes do mapper. |
 | Z8 | Tipos VRSync compostos não têm mapeamento dedicado. | Rótulos como `Residential / Home` dependem de a frase conter um sinônimo conhecido. Sem sinônimo, o tipo é `other` com o aviso `property_type_unrecognized` (antes caía em `apartment`). Tipos como `house_condo`, `studio` e `farm` só aparecem quando o rótulo traz o sinônimo em português ou inglês da lista compartilhada. | Revisão de `property_type` na importação. |
 

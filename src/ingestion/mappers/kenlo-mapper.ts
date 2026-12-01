@@ -13,6 +13,7 @@ import {
   buildUnitDedupeKey,
   buildNormalizedAddressKey,
   buildAreaSignature,
+  extractEmbeddedTowerToken,
   formatAddressLine,
   normalizePostalCode,
   normalizeUF,
@@ -194,7 +195,9 @@ export class KenloMapper {
     const statusMatch = classifyPropertyStatus(payload["status"]);
     if (payload["status"] != null && !statusMatch.recognized) warnings.push("status_unrecognized");
 
-    const tower = toOptionalText(payload["torre"]);
+    const tower = toOptionalText(payload["torre"])
+      ?? extractEmbeddedTowerToken(payload["unidade"])?.toUpperCase()
+      ?? null;
     const unitNum = normalizeUnitToken(payload["unidade"])?.toUpperCase() ?? null;
     const floor = parseInteger(payload["andar"]);
     const matricula = toOptionalText(payload["matricula"]);

@@ -144,6 +144,7 @@ O README é o índice de autoridade. Ele não substitui os documentos técnicos;
 | [`docs/entity-resolution.md`](docs/entity-resolution.md) | Normativo v0.2 | Deduplicação, survivorship e revisão. |
 | [`docs/PROPERTY-STANDARD-v0.1.md`](docs/PROPERTY-STANDARD-v0.1.md) | Baseline histórica v0.1.0 | Referência de compatibilidade v1 dos artefatos em `schema/`, `types/` e `db/`, cujos nomes de arquivo ficam preservados até v2.0. Não decide conflitos com a v0.2. |
 | [`docs/PIBRAS-STANDARD-v0.1.md`](docs/PIBRAS-STANDARD-v0.1.md) | Fundador / histórico | Consolidação original da visão, terminologia, manifesto e roadmap. |
+| [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md) | Processo | Como o corpus golden e o runner de conformidade definem o que uma implementação precisa provar, e o que cada gate não prova. |
 | [`docs/VERSIONING.md`](docs/VERSIONING.md) | Processo | Versões, RFCs, compatibilidade e promoção de draft. Sua tabela de versões já trata a v0.1.0 como baseline histórica / compatibilidade v1 e a v0.2 como vigente. |
 | [`GOVERNANCE.md`](GOVERNANCE.md) | Governança | Papéis, autoridade de mudança e rito de publicação. |
 | [`RFC_PROCESS.md`](RFC_PROCESS.md) | Processo | Como propor, revisar e aceitar mudanças normativas. |
@@ -171,8 +172,8 @@ O README é o índice de autoridade. Ele não substitui os documentos técnicos;
 
 | Arquivo | Direção | Status |
 |---|---|---|
-| [`mappings/kenlo-to-pibras.md`](mappings/kenlo-to-pibras.md) | Kenlo (JSON) -> PIBRAS | Informativo; sincronizado com `5ca1228`. K1, K2, K4, K5, K6 e K7 corrigidas; restam K3, K8 e K9 |
-| [`mappings/zap-vrsync-to-pibras.md`](mappings/zap-vrsync-to-pibras.md) | ZAP/VivaReal (XML) -> PIBRAS | Informativo; sincronizado com `5ca1228`. Z1-Z4, Z7 e Z9-Z11 corrigidas; restam Z5, Z6 e Z8, e a cobertura VRSync é parcial |
+| [`mappings/kenlo-to-pibras.md`](mappings/kenlo-to-pibras.md) | Kenlo (JSON) -> PIBRAS | Informativo; sincronizado com `b253ca4`. K1, K2, K4, K5, K6 e K7 corrigidas; restam K3, K8 e K9 |
+| [`mappings/zap-vrsync-to-pibras.md`](mappings/zap-vrsync-to-pibras.md) | ZAP/VivaReal (XML) -> PIBRAS | Informativo; sincronizado com `b253ca4`. Z1-Z4, Z7 e Z9-Z11 corrigidas; restam Z5, Z6 e Z8, e a cobertura VRSync é parcial |
 | [`mappings/schema-org-to-pibras.md`](mappings/schema-org-to-pibras.md) | PIBRAS -> schema.org | Candidato executável (exportador + round-trip no runner) |
 | [`mappings/portal-feed-notes.md`](mappings/portal-feed-notes.md) | PIBRAS -> feed de portal | Notas de distribuição |
 | [`mappings/reso-to-pibras.md`](mappings/reso-to-pibras.md) | RESO <-> PIBRAS | Bloqueado preventivamente por revisão de licença |
@@ -181,8 +182,8 @@ O README é o índice de autoridade. Ele não substitui os documentos técnicos;
 
 | Superfície | Estado | Detalhe |
 |---|---|---|
-| npm (`package.json` 0.2.0) | **Preparado, não publicado** (`"private": true`) | `exports`: `.` e `./types` (schemas Zod), `./schema` (JSON Schema), `./openapi.yaml`, `./cli`, `./reference` (implementação de referência). `npm run build` usa [`tsconfig.build.json`](tsconfig.build.json) e emite `.js` + `.d.ts` em `dist/`; `prepack` recompila antes de empacotar. |
-| Binário `pibras` | Declarado, **ainda não executável** | `bin` aponta para `src/cli/pibras-cli.ts`, que não tem shebang, e para um `.ts`, não para `dist/`. A detecção de execução direta resolve symlinks (`realpathSync`), então o limite que resta é o `bin` não executável. Use `npm run cli -- <comando> <arquivo>`, por exemplo `npm run cli -- validate examples/property.sample.json`. |
+| npm (`package.json` 0.2.0) | **Preparado, não publicado** (`"private": true`) | `exports`: `.` e `./types` (schemas Zod), `./schema` (JSON Schema), `./openapi.yaml`, `./cli`, `./core`, `./reference` (implementação de referência). `npm run build` usa [`tsconfig.build.json`](tsconfig.build.json) e emite `.js` + `.d.ts` em `dist/`; `prepack` recompila antes de empacotar. O CI roda `npm run build`, `npm pack --dry-run` e [`scripts/smoke_adoption.mjs`](scripts/smoke_adoption.mjs). |
+| Binário `pibras` | Compilado, com shebang; **não publicado** | `bin.pibras` aponta para `./dist/src/cli/pibras-cli.js`, gerado a partir de `src/cli/pibras-cli.ts`, que começa com `#!/usr/bin/env node`. A detecção de execução direta resolve symlinks (`realpathSync`). O `dist/` só existe depois de `npm run build`, e o pacote segue `private`, então o binário não é instalável a partir do npm. No checkout, use `npm run cli -- <comando> <arquivo>`, por exemplo `npm run cli -- validate examples/property.sample.json`, ou `npm run cli -- validate --entity <Schema> <arquivo>`. |
 | Python (`pyproject.toml`) | Projeto virtual, não distribuível | Sem `[build-system]`. A versão do projeto fica em `0.1.0` porque `uv.lock` registra a raiz nessa versão. |
 | Runtimes | Pins exatos | `engines` e `requires-python` fixam a toolchain do CI. Faixas para consumidores dependem da publicação. |
 
@@ -234,5 +235,5 @@ Estado em 2026-12-01: `governance/release-policy.yaml` está em `phase: legal_ap
 4. ~~Promover o runner de conformidade para CI.~~ Concluído: job `conformance` em [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 5. Completar a migração de `Owner` para `Party`/`Ownership` sem remover compatibilidade. **Aberto.**
 6. Cortar um release candidate assinado e publicar os pacotes; os estágios `rc` e `final` não foram alcançados. **Aberto.**
-7. Tornar a implementação de referência uma ferramenta de adoção. **Parcialmente concluído:** o comando `pibras validate` (cobre `Property` e `Unit`), o parser CSV RFC 4180 e a correção da maioria das lacunas dos crosswalks Kenlo e ZAP estão no código (ver [`CHANGELOG.md`](CHANGELOG.md)). **Aberto:** binário executável (`bin` para `dist/` com shebang, e CI de `build` + `npm pack`), `validate` para as demais entidades, e as lacunas restantes K3, K8, K9, Z5, Z6 e Z8 dos crosswalks.
+7. Tornar a implementação de referência uma ferramenta de adoção. **Parcialmente concluído:** o comando `pibras validate` (detecta `Property` e `Unit` e, com `--entity <Schema>`, cobre todas as entidades Zod), o parser CSV RFC 4180, o `bin` compilado com shebang apontando para `dist/`, o CI de `npm run build` + `npm pack --dry-run` + `smoke_adoption.mjs` e a correção da maioria das lacunas dos crosswalks Kenlo e ZAP estão no código (ver [`CHANGELOG.md`](CHANGELOG.md)). **Aberto:** publicação do pacote e do binário (o pacote segue `private`) e as lacunas restantes K3, K8, K9, Z5, Z6 e Z8 dos crosswalks.
 8. Ampliar a governança com mantenedores ou aprovadores de organizações distintas e um domínio neutro único para `$id` e API. **Aberto.**

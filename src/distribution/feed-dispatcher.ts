@@ -96,6 +96,14 @@ export interface SharingEventInput {
 }
 
 /**
+ * Digest técnico do payload no formato do contrato (`^sha256:[0-9a-f]{4,64}$`,
+ * igual em Zod, JSON Schema e no CHECK do DDL): `sha256:` + 64 hex minúsculos.
+ */
+export function payloadDigest(payload: string): string {
+  return `sha256:${createHash("sha256").update(payload).digest("hex")}`;
+}
+
+/**
  * Monta o SharingEvent do ledger a partir do que foi de fato emitido. Comum ao
  * FeedDispatcher e ao sync do Twenty CRM, para que todo compartilhamento passe
  * pelo mesmo registro auditável.
@@ -114,7 +122,7 @@ export function buildSharingEvent(input: SharingEventInput): SharingEvent {
     field_allowlist_version: governance.field_allowlist_version,
     shared_fields: blocked || input.emitted_fields.length === 0 ? [...governance.allowed_fields] : [...input.emitted_fields],
     record_count: input.record_count,
-    payload_digest: createHash("sha256").update(input.payload).digest("hex"),
+    payload_digest: payloadDigest(input.payload),
     status,
     correlation_id: governance.correlation_id ?? `dispatch-${randomUUID()}`,
     occurred_at: (input.now ?? new Date()).toISOString(),

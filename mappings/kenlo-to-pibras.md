@@ -14,7 +14,7 @@ importar dados exportados da Kenlo.
 | Destino | `Unit`, `Property`, `MediaAsset[]` + recibo bruto (`RawReceiver`) |
 | `source_system` | `kenlo` -> `trust_tier` **4** (`external_primary`) |
 | Estado inicial | `audit.record_state = "draft"`, `version = 1`, `created_by = "kenlo_connector"` |
-| Verificado em | 2026-12-01, contra o commit `5ca1228` (remediação M1-M6), **lendo** `kenlo-mapper.ts`, `generic-csv-mapper.ts` e os testes `E4-06`, `E4-07`, `E4-21` de `tests/types/runtime-hardening.test.ts`. A versão anterior deste texto descrevia o commit `5411f62`. Os exemplos numéricos da seção de lacunas não foram reexecutados nesta revisão |
+| Verificado em | 2026-12-01, contra o commit `b253ca4` (Onda 2), **lendo** `kenlo-mapper.ts`, `generic-csv-mapper.ts` e os testes `E4-06`, `E4-07`, `E4-21`, `R4-04` e `R4-09` de `tests/types/runtime-hardening.test.ts`, e o diff dos mapeadores entre `5ca1228` e `b253ca4`. A versão anterior deste texto descrevia o commit `5ca1228`. Os exemplos numéricos da seção de lacunas não foram reexecutados nesta revisão |
 | Licença deste texto | CC BY 4.0 (`licenses/APPLICABILITY.md`) |
 
 > **Nomes de campo de origem.** Os nomes abaixo (`codigo`, `precoVenda`,
@@ -31,7 +31,7 @@ importar dados exportados da Kenlo.
 | `codigo` | `Provenance.source_record_id` | Mesmo valor. |
 | payload inteiro | `Provenance.raw_payload_ref` | `ingestion://<uuid>/<sha256>`; digest estável com chaves ordenadas em qualquer profundidade. |
 | opção `batch_id` | `Provenance.sync_batch_id` | Repassado sem validação. |
-| — | `Unit.id`, `Property.id`, `MediaAsset.id` | UUID gerado a cada chamada (re-importar gera novos IDs; a deduplicação ocorre pela `dedupe_key`). |
+| — | `Unit.id`, `Property.id`, `MediaAsset.id` | Por padrão, UUID gerado a cada chamada (re-importar gera novos IDs; a deduplicação ocorre pela `dedupe_key`). Com a opção `deterministic_ids: true`, os IDs e o ID de ingestão derivam de (fonte, código, digest), e um replay do mesmo payload gera os mesmos IDs (teste `R4-09`). |
 
 ## Classificação comercial
 
@@ -55,8 +55,8 @@ normalização** (sem acento, minúsculas), por frase inteira.
 
 | Origem | Destino PIBRAS | Transformação |
 |---|---|---|
-| `precoVenda` | `Property.asking_price` | `parseBRLToCentavos`: número -> `round(v*100)`; texto com vírgula decimal (`"R$ 4.250.000,00"`) -> `425000000`. |
-| `precoLocacao` | `Property.rent_price` | Idem. |
+| `precoVenda` | `Property.asking_price` | `parseBRLToCentavos`: número -> `round(v*100)`; texto com vírgula decimal (`"R$ 4.250.000,00"`) -> `425000000`. Valor **zero** não vira preço: o campo fica ausente com o aviso `asking_price_zero` (valor não interpretável -> `asking_price_unparseable`; teste `R4-04`). |
+| `precoLocacao` | `Property.rent_price` | Idem, com os avisos `rent_price_zero` e `rent_price_unparseable`. |
 | `valorCondominio` | `Unit.condo_fee` | Idem. |
 | `valorIptu` | `Unit.iptu_annual` | Idem; **assume valor anual** (não há conversão de mensal). |
 | — | `Property.min_accepted_price` | Não mapeado (permanece ausente). |
@@ -94,7 +94,9 @@ A moeda é sempre `BRL`.
 
 ## Lacunas restantes
 
-Estas são as lacunas que **continuam verdadeiras** em `5ca1228`:
+Estas são as lacunas que **continuam verdadeiras** em `b253ca4` (conferidas
+lendo o código; K3 e K8 seguem como estavam, e a Onda 2 não tocou o tratamento
+de campos extras de K9):
 
 | # | Lacuna | Exemplo | Mitigação recomendada |
 |---|---|---|---|

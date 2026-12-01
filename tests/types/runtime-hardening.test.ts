@@ -858,6 +858,74 @@ test("R4-02: tower clauses are removed before the unit identifier is extracted",
   assert.equal(result.candidate_unit_id, null);
 });
 
+/* F4 N1/N2 — torre embutida em unit_number e assimetria de torre. */
+
+const HADDOCK_595 = {
+  rua: "Rua Haddock Lobo", numero: "595", bairro: "Cerqueira Cesar", cidade: "São Paulo", uf: "SP",
+  area_util: 120, dormitorios: 3, vagas: 2,
+};
+
+/** Unit com unit_number/tower crus (como chegam pela API), sem dedupe_key pré-calculada. */
+function rawTowerUnit(unitNumber: string, tower: string | null) {
+  const { unit } = GenericCSVMapper.mapRow(HADDOCK_595);
+  return { ...unit, unit_number: unitNumber, tower, dedupe_key: null };
+}
+
+function rawTowerCandidate(id: string, unitNumber: string, tower: string | null) {
+  const { unit } = GenericCSVMapper.mapRow(HADDOCK_595);
+  const dedupeKey = buildUnitDedupeKey({ address: unit.address, tower, unit_number: unitNumber });
+  return { ...unitToMatchCandidate(unit), id, unit_number: unitNumber, tower, dedupe_key: dedupeKey };
+}
+
+test("F4 N1: a tower clause embedded in unit_number is propagated into the dedupe key", () => {
+  const { unit } = GenericCSVMapper.mapRow(HADDOCK_595);
+  const key = (unitNumber: string, tower: string | null = null) =>
+    buildUnitDedupeKey({ address: unit.address, tower, unit_number: unitNumber });
+  assert.match(key("Torre 1 Apto 71") ?? "", /:t:1:u:71$/);
+  assert.match(key("Torre 2 Apto 71") ?? "", /:t:2:u:71$/);
+  assert.match(key("Bloco B Apt 71") ?? "", /:t:b:u:71$/);
+  assert.notEqual(key("Torre 1 Apto 71"), key("Torre 2 Apto 71"), "towers 1 and 2 never collide on t:na:u:71");
+  assert.match(key("Apto 71") ?? "", /:t:na:u:71$/, "no tower anywhere keeps t:na");
+  assert.match(key("Torre 2") ?? "", /:t:na:u:2$/, "a value that is only a tower clause keeps the legacy key");
+  assert.match(key("Torre 1 Apto 71", "3") ?? "", /:t:3:u:71$/, "the explicit tower column wins over the embedded clause");
+});
+
+test("F4 N1: Torre 1 Apto 71 vs Torre 2 Apto 71 without a tower column is never auto_matched", () => {
+  const incoming = rawTowerUnit("Torre 1 Apto 71", null);
+  const result = UnitMatcher.match(incoming, [rawTowerCandidate("u-t2-71", "Torre 2 Apto 71", null)]);
+  assert.notEqual(result.review_state, "auto_matched");
+  assert.ok(result.confidence <= 0.7, `confidence ${result.confidence}`);
+  assert.ok(result.match_reasons.some((r) => r.includes("tower diverges (1 != 2)")), result.match_reasons.join(" | "));
+
+  // Chaves legadas (t:na) gravadas antes da correção também não fundem as torres.
+  const legacyKey = (rawTowerCandidate("x", "Apto 71", null).dedupe_key ?? "");
+  assert.match(legacyKey, /:t:na:u:71$/);
+  const legacy = UnitMatcher.match(
+    { ...incoming, dedupe_key: legacyKey },
+    [{ ...rawTowerCandidate("u-legacy", "Torre 2 Apto 71", null), dedupe_key: legacyKey }],
+  );
+  assert.notEqual(legacy.review_state, "auto_matched");
+  assert.ok(legacy.confidence <= 0.7, `legacy confidence ${legacy.confidence}`);
+
+  const same = UnitMatcher.match(incoming, [rawTowerCandidate("u-t1-71", "Torre 1 Apto 71", null)]);
+  assert.equal(same.review_state, "auto_matched", "the same embedded tower still auto-merges");
+});
+
+test("F4 N2: tower informed on only one side caps the heuristic at 0.90 (needs_review)", () => {
+  const column = UnitMatcher.match(rawTowerUnit("71", "A"), [rawTowerCandidate("u-no-tower", "71", null)]);
+  assert.equal(column.review_state, "needs_review");
+  assert.ok(column.confidence <= 0.9, `confidence ${column.confidence}`);
+  assert.ok(column.match_reasons.some((r) => r.includes("Tower informed on only one side")), column.match_reasons.join(" | "));
+
+  const embedded = UnitMatcher.match(rawTowerUnit("Torre 1 Apto 71", null), [rawTowerCandidate("u-plain", "Apto 71", null)]);
+  assert.equal(embedded.review_state, "needs_review");
+  assert.ok(embedded.confidence <= 0.9, `embedded confidence ${embedded.confidence}`);
+
+  const reverse = UnitMatcher.match(rawTowerUnit("Apto 71", null), [rawTowerCandidate("u-towered", "71", "A")]);
+  assert.equal(reverse.review_state, "needs_review", "the asymmetry is symmetric");
+  assert.ok(reverse.confidence <= 0.9);
+});
+
 /* R4-03 — bairro é sinal fraco; abreviações de logradouro. */
 
 test("R4-03: street title abbreviations are expanded and prototype keys are inert", () => {
@@ -1314,4 +1382,60 @@ test("R6-07: validate --entity covers every exported entity schema", () => {
     assert.match(unknown.message, /Available: .*ExposurePolicy/);
     assert.equal(runPibrasCli(["validate", policyFile, "--entity"]), 1, "flag without a value is a usage error");
   });
+});
+
+test("F4-N1 (mappers): embedded tower in CSV, Kenlo and ZAP XML propagates into unit.tower and dedupe_key", () => {
+  const csv1 = GenericCSVMapper.mapRow({
+    rua: "Rua Haddock Lobo",
+    numero: "595",
+    bairro: "Jardins",
+    cidade: "São Paulo",
+    uf: "SP",
+    unidade: "Torre 1 Apto 71",
+  });
+  const csv2 = GenericCSVMapper.mapRow({
+    rua: "Rua Haddock Lobo",
+    numero: "595",
+    bairro: "Jardins",
+    cidade: "São Paulo",
+    uf: "SP",
+    unidade: "Torre 2 Apto 71",
+  });
+  assert.equal(csv1.unit.tower, "1");
+  assert.equal(csv1.unit.unit_number, "71");
+  assert.equal(csv2.unit.tower, "2");
+  assert.notEqual(csv1.unit.dedupe_key, csv2.unit.dedupe_key);
+  assert.match(csv1.unit.dedupe_key ?? "", /:t:1:u:71$/);
+  assert.match(csv2.unit.dedupe_key ?? "", /:t:2:u:71$/);
+
+  const match = UnitMatcher.match(csv1.unit, [unitToMatchCandidate(csv2.unit)]);
+  assert.notEqual(match.review_state, "auto_matched");
+
+  const kenlo = KenloMapper.map({
+    codigo: "K-T2-71",
+    endereco: {
+      logradouro: "Rua Haddock Lobo",
+      numero: "595",
+      bairro: "Jardins",
+      cidade: "São Paulo",
+      estado: "SP",
+    },
+    unidade: "Bloco B Apto 71",
+  });
+  assert.equal(kenlo.unit.tower, "B");
+  assert.equal(kenlo.unit.unit_number, "71");
+  assert.match(kenlo.unit.dedupe_key ?? "", /:t:b:u:71$/);
+
+  const zap = ZapXMLMapper.mapXmlItem(`<Imovel>
+    <CodigoImovel>Z-T1-71</CodigoImovel>
+    <Endereco>Rua Haddock Lobo</Endereco>
+    <Numero>595</Numero>
+    <Complemento>Torre 1 Apto 71</Complemento>
+    <Bairro>Jardins</Bairro>
+    <Cidade>São Paulo</Cidade>
+    <UF>SP</UF>
+  </Imovel>`);
+  assert.equal(zap.unit.tower, "1");
+  assert.equal(zap.unit.unit_number, "71");
+  assert.match(zap.unit.dedupe_key ?? "", /:t:1:u:71$/);
 });

@@ -6,11 +6,11 @@ import {
   dedupeKeyWithoutNeighborhood,
   isMatchableDedupeKey,
   isSpecificAddressKey,
-  normalizeTowerToken,
   normalizeUnitToken,
   parseMatricula,
   parseNormalizedAddressKey,
   parseUnitDedupeKey,
+  resolveTowerToken,
   type AddressKeyParts,
   type ParsedMatricula,
 } from "./normalizer.ts";
@@ -132,7 +132,7 @@ function buildView(params: {
     locator: isSpecificAddressKey(params.address_key) ? addressLocatorFromKey(params.address_key) : null,
     hasAddressInput: address !== null || (typeof params.address_key === "string" && params.address_key.trim().length > 0),
     unit: normalizeUnitToken(params.unit_number),
-    tower: normalizeTowerToken(params.tower),
+    tower: resolveTowerToken(params.tower, params.unit_number),
   };
 }
 
@@ -205,7 +205,8 @@ export class UnitMatcher {
    * - unidades, torres ou matrículas divergentes nunca passam de 0,70;
    * - matrícula igual sem cartório verificado só chega a 1,0 com logradouro e
    *   número, ou unidade, iguais; com logradouro divergente cai a 0,70;
-   * - auto_matched heurístico exige número de unidade confirmado;
+   * - auto_matched heurístico exige número de unidade confirmado, o que não
+   *   ocorre quando só um lado informa a torre (coluna ou cláusula embutida);
    * - chaves degeneradas (sem logradouro/número/unidade) são ignoradas;
    * - o bairro é sinal fraco: uma fonte sem bairro ainda casa pela chave
    *   uf:cidade:logradouro:número;
@@ -382,8 +383,11 @@ export class UnitMatcher {
       if (conflictingNeighborhood) reasons.push("Neighborhood differs between sources (weak signal); auto-match withheld");
       if (inc.unit && cand.unit && inc.unit === cand.unit) {
         score += 0.35;
-        unitConfirmed = !conflictingNeighborhood;
+        // Torre só de um lado (F4 N2): "Apto 71" pode ser o 71 de qualquer torre.
+        const towerAsymmetric = (inc.tower === null) !== (cand.tower === null);
+        unitConfirmed = !conflictingNeighborhood && !towerAsymmetric;
         reasons.push("Unit number match (+0.35)");
+        if (towerAsymmetric) reasons.push("Tower informed on only one side; unit not confirmed");
       }
     }
 

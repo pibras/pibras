@@ -37,13 +37,18 @@ Não existem componentes `PortalFeedMapper`, `PortalFeedValidator` ou
 
 ## Lacunas conhecidas do código atual
 
-- `FeedItemInput` não recebe `Listing`. Por isso o gerador **deriva**
-  `PriceDisplay` da presença de `asking_price` (`visible` se houver preço) e
-  `AddressDisplay` de heurística sobre o endereço (`full` se houver rua e
-  número, senão `approximate`), em vez de ler `Listing.price_display` e
-  `Listing.address_display`. Um listing `on_request` cujo imóvel tenha
-  `asking_price` ainda sairia com preço; a correção normativa é o feed
-  consumir `Listing` (ou `property_public`) e respeitar os dois campos.
+- `FeedItemInput` agora aceita `listing?: { price_display, address_display,
+  exposure_level }` (`ListingDisplayInput`, `src/policy/evaluator.ts`). Quando
+  o chamador informa o `Listing`, `PriceDisplay` e `AddressDisplay` saem da
+  projeção (Listing + política + piso público), e um listing `on_request` não
+  emite preço numérico mesmo que o imóvel tenha `asking_price`; `exposure_level`
+  só endurece (vale o mais restritivo entre o Listing e a política).
+  `full` em `AddressDisplay` exige rua e número emitidos. O campo é
+  **opcional**: sem `listing`, o gerador volta a derivar `PriceDisplay` da
+  presença de preço emitido (`visible`, senão `on_request`) e `AddressDisplay` de
+  rua e número (`full` se ambos existirem, senão `approximate`). Quem monta
+  o feed precisa passar o `Listing` (ou os campos de `property_public`) para
+  que os dois campos sejam respeitados.
 - `<Price>` é emitido em reais **sem perda de centavos**, por
   `formatCentavos` (`src/distribution/portal-xml-generator.ts`):
   `3500000000` -> `35000000` e `125050` -> `1250.50`. Valores que não sejam

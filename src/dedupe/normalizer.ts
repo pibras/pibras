@@ -347,6 +347,34 @@ export function normalizeUnitToken(val: unknown): string | null {
   return canonicalToken(digitIndex !== undefined ? tokenWithLetterSuffix(rest, digitIndex) : rest.join(""));
 }
 
+/**
+ * Token de torre/bloco embutido no campo da unidade ("Torre 1 Apto 71" -> "1",
+ * "Bloco B Apt 71" -> "b"). Só existe quando, além da cláusula de torre, sobra
+ * um identificador de unidade: um valor que é apenas "Bloco B" continua sendo o
+ * próprio identificador da unidade (ver `normalizeUnitToken`) e devolve null.
+ * Várias cláusulas ("Torre A Bloco 2 Apto 71") são concatenadas em ordem.
+ */
+export function extractEmbeddedTowerToken(val: unknown): string | null {
+  const clean = sanitizeString(val);
+  if (!clean || UNKNOWN_MARKERS.has(clean)) return null;
+  const { rest, towers } = removeTowerClauses(clean.split(" ").filter(Boolean));
+  if (towers.length === 0 || rest.length === 0 || normalizeUnitToken(val) === null) return null;
+  const tokens = towers
+    .filter((tower) => !UNKNOWN_MARKERS.has(tower))
+    .map(canonicalToken)
+    .filter((token): token is string => token !== null);
+  return tokens.length > 0 ? tokens.join("") : null;
+}
+
+/**
+ * Torre efetiva de um registro: a coluna `tower` vence; sem ela, vale a
+ * cláusula de torre embutida em `unit_number` (F4 N1). Assim "Torre 1 Apto 71"
+ * e "Torre 2 Apto 71" sem coluna de torre nunca colidem em `t:na:u:71`.
+ */
+export function resolveTowerToken(tower: unknown, unitNumber: unknown): string | null {
+  return normalizeTowerToken(tower) ?? extractEmbeddedTowerToken(unitNumber);
+}
+
 /** Extrai o token canônico de torre/bloco ("Torre A" -> "a", "Bl. 2" -> "2"). */
 export function normalizeTowerToken(val: unknown): string | null {
   const clean = sanitizeString(val);
@@ -530,6 +558,9 @@ export function dedupeKeyWithoutNeighborhood(key: unknown): string | null {
  * - Com matrícula: "mat:<cartorio>:<matricula>" (ou "mat:<matricula>" sem cartório)
  * - Senão: "unit:<addr_key>:t:<torre>:u:<unidade>"
  *
+ * A torre vem da coluna `tower` ou, na falta dela, da cláusula embutida em
+ * `unit_number` ("Torre 1 Apto 71" -> "...:t:1:u:71").
+ *
  * Devolve null (chave não casável) quando não há matrícula e faltam logradouro,
  * número real (não "s/n") ou a unidade. Uma chave construída sobre
  * placeholders tem entropia zero e provocava auto-merge em massa.
@@ -556,7 +587,7 @@ export function buildUnitDedupeKey(params: {
 
   const unit = normalizeUnitToken(params.unit_number);
   if (!unit) return null;
-  const tower = normalizeTowerToken(params.tower) ?? "na";
+  const tower = resolveTowerToken(params.tower, params.unit_number) ?? "na";
 
   return `unit:${buildNormalizedAddressKey(address)}:t:${tower}:u:${unit}`;
 }

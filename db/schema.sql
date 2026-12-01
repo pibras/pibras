@@ -998,7 +998,12 @@ CREATE TABLE data_subject_request (
   -- Prazo nunca antecede o pedido; atendimento exige carimbo (espelhado no
   -- allOf do JSON Schema e no .refine() do Zod).
   CHECK (due_at >= requested_at),
-  CHECK (status <> 'fulfilled' OR fulfilled_at IS NOT NULL)
+  CHECK (status <> 'fulfilled' OR fulfilled_at IS NOT NULL),
+  -- O pedido nunca perde o vínculo com o titular: sem party_id (inclusive
+  -- depois do ON DELETE SET NULL) o subject_ref_hash tem de estar presente.
+  -- Apagar o titular de um DSAR sem hash falha até o hash ser gravado.
+  CONSTRAINT data_subject_request_subject_link_check
+    CHECK (party_id IS NOT NULL OR subject_ref_hash IS NOT NULL)
 );
 CREATE INDEX idx_dsr_tenant ON data_subject_request(tenant_id);
 CREATE INDEX idx_dsr_party ON data_subject_request(party_id);

@@ -101,10 +101,11 @@ O teste `node:test` lê **os mesmos fixtures** de `tests/golden/` usados pelo ru
 | `PortalXMLGenerator` | `portal-feed.valid.xml` | O feed gerado tem as mesmas tags, ordem e valores do golden, com preço mascarado e endereço aproximado. |
 | `Money`, `parseBRLToCentavos`, `formatCentavos` | `money.centavos.expected.json` | Centavos exatos nos dois sentidos. |
 
-Divergências já conhecidas ficam registradas como `todo`. Elas aparecem em toda execução sem reprovar o job e devem virar asserção comum quando o runtime for corrigido:
+Divergências já conhecidas ficam registradas como `todo`. Elas aparecem em toda execução sem reprovar o job e devem virar asserção comum quando o runtime for corrigido. Hoje resta uma:
 
-- o heurístico TS dá 0,65 (`confirmed_unique`) para endereço + área, enquanto `unit.dedupe-review-band.json` declara 0,82 (`needs_review`);
-- o avaliador TS trata condição desconhecida como regra inerte, e `exposure-policy.unknown-condition.invalid.json` fica `allow` em canal interno; o runner Python falha fechado.
+- o heurístico TS dá 0,65 (`confirmed_unique`) para endereço + área, enquanto `unit.dedupe-review-band.json` declara 0,82 (`needs_review`).
+
+A divergência do avaliador de política foi fechada: `ExposurePolicyEvaluator` (`src/policy/evaluator.ts`) falha fechado para regras `deny` e `needs_approval` com condição desconhecida, ausente ou não primitiva, como o runner Python, e o caso do `golden-cross-check.test.ts` passa como asserção comum, sem `todo`.
 
 ## Verificação local
 

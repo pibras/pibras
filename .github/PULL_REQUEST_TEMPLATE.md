@@ -27,6 +27,8 @@ Classificação semântica (`docs/VERSIONING.md`): `MAJOR` / `MINOR` / `PATCH`
 
 - [ ] Rodei a "Verificação canônica" de `CONTRIBUTING.md` e todos os passos passaram nesta revisão
 - [ ] `uv run pytest`, `npm run typecheck` e `npm run test:types` passam
+- [ ] `npm run build`, `npm pack --dry-run --json` e `npm run smoke:adoption` passam (superfície publicada em `dist/`)
+- [ ] Em um PostgreSQL 16 limpo, `db/schema.sql`, `tests/postgres/property_public.sql` e `tests/postgres/governance.sql` aplicam sem erro (`psql -v ON_ERROR_STOP=1 -f ...`)
 - [ ] `uv run scripts/check_identity.py` passa **depois** de adicionar os arquivos novos ao índice (`git add`)
 
 ### Conteúdo

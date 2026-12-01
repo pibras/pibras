@@ -493,6 +493,12 @@ SELECT pg_temp.assert_true('DSAR keeps subject_ref_hash after party deletion',
    WHERE id = '20000000-0000-4000-8000-000000000151'
      AND party_id IS NULL AND subject_ref_hash = 'subject-hash-d') = 1);
 
+-- A DSAR must stay linked to its subject: party_id or subject_ref_hash.
+SELECT pg_temp.expect_error('data_subject_request: neither party_id nor subject_ref_hash', $q$
+  INSERT INTO data_subject_request (tenant_id, party_id, subject_ref_hash, request_type, due_at)
+  VALUES ('20000000-0000-4000-8000-000000000011', NULL, NULL, 'access', now() + interval '15 days')
+$q$, '23514', '%data_subject_request_subject_link_check%');
+
 -- automated_decision: a contract payload without subject is persistible, but
 -- a decision that materially affects a subject must identify it.
 INSERT INTO automated_decision (

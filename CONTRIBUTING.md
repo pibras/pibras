@@ -74,6 +74,11 @@ uv run scripts/check_identity.py
 uv run --frozen python scripts/validate_release_policy.py governance/release-policy.yaml
 bash scripts/qa/task-3.sh --report "$(mktemp -d)/task-3-manifest.json"
 
+# 4a. Superfície publicada (dist/): build, conteúdo do pacote e smoke de adoção
+npm run build
+npm pack --dry-run --json
+npm run smoke:adoption        # o CI roda `node scripts/smoke_adoption.mjs`
+
 # 5. Lint dos scripts de QA
 uv run shellcheck scripts/qa/*.sh
 
@@ -85,6 +90,7 @@ git ls-files -z | xargs -0 uv run detect-secrets-hook --baseline .secrets.baseli
 # 7. DDL de referência e teste de comportamento em PostgreSQL 16 limpo
 psql -h 127.0.0.1 -U postgres -d pibras -v ON_ERROR_STOP=1 -f db/schema.sql
 psql -h 127.0.0.1 -U postgres -d pibras -v ON_ERROR_STOP=1 -f tests/postgres/property_public.sql
+psql -h 127.0.0.1 -U postgres -d pibras -v ON_ERROR_STOP=1 -f tests/postgres/governance.sql
 ```
 
 O job `conformance` do CI roda, num ambiente só com as dependências de runtime,
@@ -99,7 +105,14 @@ manter o ambiente travado pelo `uv.lock`.
 
 O passo 7 assume um PostgreSQL 16 vazio em `127.0.0.1` com o banco `pibras` e o
 usuário `postgres` sem senha, como o serviço do CI. Ajuste host, usuário e
-banco ao seu ambiente.
+banco ao seu ambiente. `tests/postgres/governance.sql` roda como superusuário
+(a seção de papéis usa `SET LOCAL ROLE`) e desfaz tudo ao final, então pode
+rodar logo depois de `property_public.sql` no mesmo banco.
+
+No CI, o manifesto do `scripts/qa/task-3.sh` é publicado com
+`actions/upload-artifact` (retenção de 30 dias) logo depois do passo 4; esse
+envio não tem equivalente local. O passo 4a precisa de `dist/`, que o
+`npm run build` gera e o `.gitignore` exclui.
 
 Fora da lista do CI, o DCO (item 7 do checklist abaixo) é conferido
 manualmente, e o SQL de migração B1 a B5 do guia não é executado por nenhum

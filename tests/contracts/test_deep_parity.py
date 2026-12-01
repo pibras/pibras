@@ -11,6 +11,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -132,8 +133,11 @@ def apply_mutation(root: Path, mutation: Mutation) -> None:
 
 
 def run_checker(root: Path) -> tuple[int, dict]:
+    # sys.executable is the uv.lock-pinned interpreter running pytest. A bare
+    # `uv run <script>` honours the PEP 723 header and resolves an ephemeral
+    # environment outside the lock file.
     proc = subprocess.run(
-        ["uv", "run", str(CHECKER), "--root", str(root), "--format", "json"],
+        [sys.executable, str(CHECKER), "--root", str(root), "--format", "json"],
         capture_output=True,
         text=True,
         cwd=REPO_ROOT,

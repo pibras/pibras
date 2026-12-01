@@ -6,7 +6,7 @@ import {
   FeedDispatcher,
   GenericCSVMapper,
 } from "../../src/index.ts";
-import type { ExposurePolicy } from "../../types/mbras.ts";
+import { SharingEvent, type ExposurePolicy } from "../../types/mbras.ts";
 
 test("TwentyCRMSync converts canonical property and unit to TwentyCRM payload", () => {
   const { property, unit } = GenericCSVMapper.mapRow({
@@ -198,11 +198,12 @@ test("FeedDispatcher creates SharingEvent audit trail for LGPD compliance", () =
   };
 
   const dispatchResult = FeedDispatcher.dispatch({
-    tenant_id: "00000000-0000-0000-0000-000000000001",
-    partner_relationship_id: "00000000-0000-0000-0000-000000000002",
-    processing_purpose_id: "00000000-0000-0000-0000-000000000003",
-    legal_basis_assessment_id: "00000000-0000-0000-0000-000000000004",
-    field_allowlist_id: "00000000-0000-0000-0000-000000000005",
+    // UUIDs RFC 9562 (v4) para que o SharingEvent valide no Zod canônico.
+    tenant_id: "00000000-0000-4000-8000-000000000001",
+    partner_relationship_id: "00000000-0000-4000-8000-000000000002",
+    processing_purpose_id: "00000000-0000-4000-8000-000000000003",
+    legal_basis_assessment_id: "00000000-0000-4000-8000-000000000004",
+    field_allowlist_id: "00000000-0000-4000-8000-000000000005",
     field_allowlist_version: 1,
     allowed_fields: ["code", "headline", "asking_price", "address.neighborhood_raw", "usable_area_m2"],
     channel_type: "portal",
@@ -213,6 +214,7 @@ test("FeedDispatcher creates SharingEvent audit trail for LGPD compliance", () =
   assert.equal(dispatchResult.channel_type, "portal");
   assert.ok(dispatchResult.payload.includes("<Listings>"));
   assert.equal(dispatchResult.sharing_event.status, "delivered");
-  assert.ok(dispatchResult.sharing_event.payload_digest.length === 64);
+  assert.match(dispatchResult.sharing_event.payload_digest, /^sha256:[0-9a-f]{64}$/);
+  SharingEvent.parse(dispatchResult.sharing_event);
   assert.equal(dispatchResult.sharing_event.shared_fields.length, 5);
 });

@@ -55,8 +55,9 @@ import type {
   RetentionPolicy,
   Unit,
 } from "../../types/mbras.ts";
+import { SharingEvent } from "../../types/mbras.ts";
 
-const TS = "2026-06-19T12:00:00Z";
+const TS ="2026-06-19T12:00:00Z";
 const NOW = new Date("2026-07-01T12:00:00Z");
 const clock = { now: () => NOW };
 const TENANT = "33333333-3333-4333-8333-333333333333";
@@ -816,7 +817,8 @@ test("R3-02: syncToTwentyCRM masks address, CEP and unlicensed photos and record
   assert.equal(event.status, "delivered");
   assert.equal(event.record_count, 1);
   assert.equal(event.field_allowlist_version, 2);
-  assert.match(event.payload_digest, /^[0-9a-f]{64}$/);
+  assert.match(event.payload_digest, /^sha256:[0-9a-f]{64}$/);
+  SharingEvent.parse(event);
   assert.ok(event.shared_fields.includes("address.street") && !event.shared_fields.includes("address.number"));
   assert.ok(!JSON.stringify(synced.payload).includes("KENLO-42") && !JSON.stringify(synced.payload).includes("01449"));
 
@@ -825,6 +827,7 @@ test("R3-02: syncToTwentyCRM masks address, CEP and unlicensed photos and record
   assert.equal(denied.payload, null);
   assert.equal(denied.sharing_event.status, "blocked");
   assert.equal(denied.sharing_event.failure_code, "POLICY_DENIED");
+  SharingEvent.parse(denied.sharing_event);
   assert.equal(denied.evaluation?.reason_code, "approval_record_missing");
   assert.throws(() => TwentyCRMSync.toTwentyCRM({ property, unit, policy: confidential }), TwentyCRMPolicyError);
   assert.equal(TwentyCRMSync.toTwentyCRM({ property, unit, policy: restricted }).number, undefined);

@@ -11,6 +11,7 @@ import {
   buildUnitDedupeKey,
   buildNormalizedAddressKey,
   buildAreaSignature,
+  extractEmbeddedTowerToken,
   formatAddressLine,
   normalizePostalCode,
   normalizeUF,
@@ -754,9 +755,12 @@ export class ZapXMLMapper {
     // na mesma chave determinística de deduplicação.
     const unitToken = normalizeUnitToken(parsed.unitNumber) ?? normalizeUnitToken(extractUnitNumber(parsed.complement));
     const unitNumber = unitToken ? unitToken.toUpperCase() : null;
+    const tower = parsed.tower
+      ?? (extractEmbeddedTowerToken(parsed.unitNumber) ?? extractEmbeddedTowerToken(parsed.complement))?.toUpperCase()
+      ?? null;
     const dedupeKey = buildUnitDedupeKey({
       address,
-      tower: parsed.tower,
+      tower,
       floor: floor ?? null,
       unit_number: unitNumber,
     });
@@ -798,7 +802,7 @@ export class ZapXMLMapper {
       property_type: propertyType.value,
       address,
       unit_number: unitNumber,
-      tower: parsed.tower ?? null,
+      tower,
       floor: floor ?? null,
       usable_area_m2: usableArea ?? null,
       total_area_m2: totalArea ?? null,

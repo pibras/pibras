@@ -13,6 +13,7 @@ import {
   buildUnitDedupeKey,
   buildNormalizedAddressKey,
   buildAreaSignature,
+  extractEmbeddedTowerToken,
   formatAddressLine,
   normalizePostalCode,
   normalizeUF,
@@ -380,8 +381,10 @@ export class GenericCSVMapper {
 
     const matricula = toOptionalText(pick(row, "matricula", "numero_matricula"));
     const registryOffice = pick(row, "cartorio", "registro_imoveis", "cartorio_ri", "ri", "oficio");
-    const tower = toOptionalText(pick(row, "torre", "bloco", "tower"));
     const rawUnit = pick(row, "unidade", "apartamento", "apto", "unit_number");
+    const tower = toOptionalText(pick(row, "torre", "bloco", "tower"))
+      ?? extractEmbeddedTowerToken(rawUnit)?.toUpperCase()
+      ?? null;
     const unitNumber = normalizeUnitToken(rawUnit)?.toUpperCase() ?? null;
     const floor = parseInteger(pick(row, "andar", "floor"));
 

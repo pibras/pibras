@@ -1665,6 +1665,7 @@ types/
   mbras.ts                   # schemas Zod + tipos TypeScript (caminho de compatibilidade v1)
 db/
   schema.sql                 # DDL Postgres de referência
+  migrations/v0.1.0-to-v0.2/001_reconcile.sql   # SQL executável de B1-B5 e do endurecimento H
 examples/
   property.sample.json
 mappings/
@@ -1681,7 +1682,7 @@ tests/
   README.md
   golden/                    # 27 fixtures + conformance-cases.json
   contracts/                 # gates de paridade e de política de release
-  postgres/property_public.sql
+  postgres/                  # property_public.sql, governance.sql
   types/                     # testes TypeScript
 docs/
   PIBRAS-STANDARD-v0.2.md    # normativo vigente
