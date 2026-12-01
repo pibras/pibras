@@ -7,10 +7,24 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runIngestionCycle, unitToMatchCandidate } from "../../src/ingestion/cycle.ts";
 import {
+  parsePriceCentavos,
+  parseXmlDocumentWithDiagnostics,
+  RawReceiver,
+  InMemoryRawStore,
+  redactPii,
+  isPiiFieldName,
+  REDACTED_VALUE,
+  MAX_ALLOWED_SIZE_BYTES,
+  verifyMagicBytes,
+  isSupportedMediaContentType,
+  normalizeStreetName,
+  UNVERIFIED_MATRICULA_CAP,
+  listValidatableEntities,
   parseBRLToCentavos,
   GenericCSVMapper,
   KenloMapper,
@@ -766,5 +780,538 @@ test("E6-09: validate and generate-feed commands", () => {
     assert.ok(String(feed.output).includes("<Carga>"));
 
     assert.equal(runPibrasCli([]), 1);
+  });
+});
+
+/* ================================================================== *
+ * Onda 2 (reauditoria R4) — caminhos de merge, ingestão, survivorship,
+ * mídia e CLI.
+ * ================================================================== */
+
+const UUID_V5 = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/* R4-01 — matrícula sem cartório verificado. */
+
+test("R4-01: same matricula without registry office on distinct streets is confirmed_unique (0.70)", () => {
+  const { unit } = GenericCSVMapper.mapRow({ matricula: "55.555", rua: "Rua Augusta", numero: "100", cidade: "São Paulo", uf: "SP" });
+  const result = UnitMatcher.match(unit, [
+    { id: "u-oscar", matricula: "55555", normalized_address_key: "br:sp:sao_paulo::rua_oscar_freire:200" },
+  ]);
+  assert.equal(result.confidence, 0.7);
+  assert.equal(result.review_state, "confirmed_unique");
+  assert.equal(result.candidate_unit_id, null);
+  assert.ok(result.match_reasons.some((r) => r.includes("street/number diverge")), result.match_reasons.join(" | "));
+});
+
+test("R4-01: matricula with registry office on one side only and no corroboration is capped at 0.94", () => {
+  const { unit } = GenericCSVMapper.mapRow({ matricula: "77.777 - 4º RI", cidade: "São Paulo", uf: "SP" });
+  const result = UnitMatcher.match(unit, [
+    { id: "u-same-city", matricula: "77777", normalized_address_key: "br:sp:sao_paulo:::" },
+  ]);
+  assert.equal(result.confidence, UNVERIFIED_MATRICULA_CAP);
+  assert.equal(result.review_state, "needs_review");
+  assert.equal(result.candidate_unit_id, "u-same-city");
+
+  const malformedKey = UnitMatcher.match(unit, [{ id: "u-bad-key", matricula: "77777", normalized_address_key: "garbage" }]);
+  assert.equal(malformedKey.review_state, "needs_review", "a malformed address key is not a matricula-only record");
+});
+
+test("R4-01: unverified matricula corroborated by street+number (or unit) still auto-merges", () => {
+  const { unit } = GenericCSVMapper.mapRow({ matricula: "88888", rua: "R. Augusta", numero: "100", cidade: "São Paulo", uf: "SP" });
+  const byStreet = UnitMatcher.match(unit, [
+    { id: "u-augusta", matricula: "88888", normalized_address_key: "br:sp:sao_paulo:consolacao:rua_augusta:100" },
+  ]);
+  assert.equal(byStreet.review_state, "auto_matched");
+  assert.ok(byStreet.match_reasons.some((r) => r.includes("corroborated by street+number")));
+
+  const withUnit = GenericCSVMapper.mapRow({ matricula: "99999", unidade: "Apto 12", cidade: "São Paulo", uf: "SP" }).unit;
+  const byUnit = UnitMatcher.match(withUnit, [{ id: "u-12", matricula: "99999", unit_number: "12", normalized_address_key: "br:sp:sao_paulo:::" }]);
+  assert.equal(byUnit.review_state, "auto_matched");
+});
+
+test("R4-01: matricula-only inventory record keeps the legacy 1.0 (documented compatibility exception)", () => {
+  const { unit } = GenericCSVMapper.mapRow({ rua: "Avenida Europa", numero: "500", matricula: "112233" });
+  const result = UnitMatcher.match(unit, [{ id: "bare", matricula: "112233" }]);
+  assert.equal(result.confidence, 1);
+  assert.ok(result.match_reasons.some((r) => r.includes("matricula-only record")));
+});
+
+/* R4-02 — o número da torre nunca vira o número da unidade. */
+
+test("R4-02: tower clauses are removed before the unit identifier is extracted", () => {
+  assert.equal(normalizeUnitToken("Torre 2 Apto 71"), "71");
+  assert.equal(normalizeUnitToken("Torre 2 Apto 82"), "82");
+  assert.notEqual(normalizeUnitToken("Torre 2 Apto 71"), normalizeUnitToken("Torre 2 Apto 82"));
+  assert.equal(normalizeUnitToken("Torre 1 - 71"), "71");
+  assert.equal(normalizeUnitToken("Bl. 3 Ap. 12"), "12");
+  assert.equal(normalizeUnitToken("Apto 71 Bloco B"), "71");
+  assert.equal(normalizeUnitToken("Apto nº 71"), "71");
+  assert.equal(normalizeUnitToken("2 71"), null, "several bare numbers are ambiguous");
+  assert.equal(normalizeUnitToken("Torre 2"), "2", "a value that is only a tower clause keeps the legacy token");
+
+  const row = { rua: "Rua Haddock Lobo", numero: "595", cidade: "São Paulo", uf: "SP" };
+  const a71 = GenericCSVMapper.mapRow({ ...row, unidade: "Torre 2 Apto 71" }).unit;
+  const a82 = GenericCSVMapper.mapRow({ ...row, unidade: "Torre 2 Apto 82" }).unit;
+  assert.notEqual(a71.dedupe_key, a82.dedupe_key);
+  const result = UnitMatcher.match(a71, [unitToMatchCandidate(a82)]);
+  assert.notEqual(result.review_state, "auto_matched");
+  assert.equal(result.candidate_unit_id, null);
+});
+
+/* R4-03 — bairro é sinal fraco; abreviações de logradouro. */
+
+test("R4-03: street title abbreviations are expanded and prototype keys are inert", () => {
+  assert.equal(normalizeStreetName("R. Dr. Arnaldo"), "rua doutor arnaldo");
+  assert.equal(normalizeStreetName("Av. Pres. Juscelino Kubitschek"), "avenida presidente juscelino kubitschek");
+  assert.equal(normalizeStreetName("Al. Eng. Prof. Cel. Gen. Mal. Ver. Dep. Sen. Brig. Alm. X"),
+    "alameda engenheiro professor coronel general marechal vereador deputado senador brigadeiro almirante x");
+  assert.equal(normalizeStreetName("Constructor"), "constructor");
+  assert.equal(normalizeUF("constructor"), null);
+});
+
+const KENLO_MELO_ALVES = {
+  codigo: "K9", unidade: "Apto 41",
+  endereco: { logradouro: "R. Dr. Melo Alves", numero: "200", bairro: "Jardins", cidade: "São Paulo", estado: "SP" },
+};
+
+function zapMeloAlves(bairro: string | null) {
+  return ZapXMLMapper.mapXmlItem(`<Imovel><CodigoImovel>Z9</CodigoImovel><Logradouro>Rua Doutor Melo Alves</Logradouro>
+    <Numero>200</Numero><Complemento>Apto 41</Complemento>${bairro ? `<Bairro>${bairro}</Bairro>` : ""}
+    <Cidade>São Paulo</Cidade><UF>SP</UF></Imovel>`);
+}
+
+test("R4-03: ZAP without neighborhood still matches Kenlo with neighborhood", () => {
+  const kenlo = KenloMapper.map(KENLO_MELO_ALVES);
+  const zap = zapMeloAlves(null);
+  assert.notEqual(kenlo.unit.dedupe_key, zap.unit.dedupe_key, "the canonical key keeps the neighborhood segment");
+  const result = UnitMatcher.match(zap.unit, [unitToMatchCandidate(kenlo.unit)]);
+  assert.equal(result.review_state, "auto_matched");
+  assert.equal(result.candidate_unit_id, kenlo.unit.id);
+});
+
+test("R4-03: conflicting neighborhoods keep recall but withhold auto-match", () => {
+  const kenlo = KenloMapper.map(KENLO_MELO_ALVES);
+  const result = UnitMatcher.match(zapMeloAlves("Pinheiros").unit, [unitToMatchCandidate(kenlo.unit)]);
+  assert.equal(result.review_state, "needs_review");
+  assert.ok(result.match_reasons.some((r) => r.includes("neighborhood ignored")));
+});
+
+/* R4-11 — media_phashes e bônus visual condicionado ao endereço. */
+
+test("R4-11: media_phashes are read and the visual bonus requires non-conflicting addresses", () => {
+  const unit = haddockUnit(undefined);
+  const hash = computeAverageHash(LUMA);
+  const incoming = Object.assign({ ...unit }, { media_phashes: [hash] });
+  const sameAddress = { ...similarCandidate("unit-71", "71", unit.normalized_address_key), media_checksums: undefined, media_phashes: [hash] };
+  const matched = UnitMatcher.match(incoming, [sameAddress]);
+  assert.ok(matched.match_reasons.includes("Visual media match via pHash (+0.10)"), matched.match_reasons.join(" | "));
+
+  const otherStreet = { ...sameAddress, id: "unit-bela-cintra", normalized_address_key: "br:sp:sao_paulo:cerqueira_cesar:rua_bela_cintra:100" };
+  const conflicting = UnitMatcher.match(incoming, [otherStreet]);
+  assert.ok(conflicting.match_reasons.some((r) => r.includes("ignored: addresses conflict")));
+  assert.ok(!conflicting.match_reasons.includes("Visual media match via pHash (+0.10)"));
+  assert.equal(conflicting.review_state, "confirmed_unique");
+});
+
+/* R4-04 — preço zero. */
+
+test("R4-04: zero sale/rent prices are rejected while zero condo fee and IPTU stay valid", () => {
+  assert.equal(parsePriceCentavos("0,00"), undefined);
+  assert.equal(parsePriceCentavos(0), undefined);
+  assert.deepEqual(parsePriceCentavos("0,00", { allowZero: true }), { amount: 0, currency: "BRL" });
+  assert.deepEqual(parsePriceCentavos("R$ 1.000,00"), { amount: 100_000, currency: "BRL" });
+
+  const csv = GenericCSVMapper.mapRow({ rua: "Rua A", numero: "1", valor: "0,00", aluguel: 0, condominio: "0,00", iptu: 0 });
+  assert.equal(csv.property.asking_price, undefined);
+  assert.equal(csv.property.rent_price, undefined);
+  assert.deepEqual(csv.unit.condo_fee, { amount: 0, currency: "BRL" });
+  assert.deepEqual(csv.unit.iptu_annual, { amount: 0, currency: "BRL" });
+  const warnings = csv.unit.audit.data_quality?.warnings ?? [];
+  assert.ok(warnings.includes("asking_price_zero") && warnings.includes("rent_price_zero"), warnings.join(","));
+
+  assert.equal(KenloMapper.map({ precoVenda: "0", precoLocacao: 0 }).property.asking_price, undefined);
+  const zap = ZapXMLMapper.mapXmlItem("<Imovel><PrecoVenda>0</PrecoVenda><ValorCondominio>0</ValorCondominio></Imovel>");
+  assert.equal(zap.property.asking_price, undefined);
+  assert.ok(zap.warnings.includes("price_zero"));
+  assert.deepEqual(zap.unit.condo_fee, { amount: 0, currency: "BRL" });
+});
+
+/* R4-08 / R4-14 — XML malformado, namespaces, atributos e status. */
+
+const TRUNCATED_FEED =
+  "<Carga><Imoveis><Imovel><CodigoImovel>A1</CodigoImovel></Imovel><Imovel><CodigoImovel>A2</CodigoImovel><Titulo>Cort";
+
+test("R4-08: truncated feeds produce diagnostics, warnings, or XmlInputError in strict mode", () => {
+  const { items, diagnostics } = ZapXMLMapper.splitXmlItemsWithDiagnostics(TRUNCATED_FEED);
+  assert.equal(items.length, 2);
+  assert.ok(diagnostics.some((d) => d.code === "unclosed_elements"));
+  assert.throws(() => ZapXMLMapper.splitXmlItems(TRUNCATED_FEED, { strict: true }), (error: unknown) =>
+    error instanceof XmlInputError && error.diagnostics.some((d) => d.code === "unclosed_elements"));
+
+  const complete = ZapXMLMapper.mapXmlItem(items[0]!);
+  assert.ok(!complete.warnings.some((w) => w.startsWith("xml_malformed")));
+  const truncated = ZapXMLMapper.mapXmlItem(items[1]!);
+  assert.equal(truncated.property.code, "A2");
+  assert.ok(truncated.warnings.includes("xml_malformed:unclosed_elements"), truncated.warnings.join(","));
+  assert.ok(truncated.unit.audit.data_quality?.warnings.includes("xml_malformed:unclosed_elements"));
+  assert.throws(() => ZapXMLMapper.mapXmlItem(items[1]!, { strict: true }), XmlInputError);
+
+  const codes = (xml: string) => parseXmlDocumentWithDiagnostics(xml).diagnostics.map((d) => d.code);
+  assert.ok(codes("<a></b></a>").includes("unmatched_closing_tag"));
+  assert.ok(codes("<a><b").includes("unterminated_tag"));
+  assert.ok(codes("<a><b></a>").includes("unclosed_elements"), "implicitly closed elements are reported");
+  assert.deepEqual(codes("<a><b/>x</a>"), []);
+});
+
+test("R4-08: namespace prefixes are normalized and item attributes are preserved", () => {
+  const feed = '<feed xmlns:ns="urn:x"><ns:Listing id="L-77" status="active"><ns:Title>Casa &amp; Jardim</ns:Title></ns:Listing></feed>';
+  const [item] = ZapXMLMapper.splitXmlItems(feed);
+  assert.ok(item?.startsWith("<ns:Listing id=\"L-77\""), String(item));
+  assert.deepEqual(ZapXMLMapper.parseItem(item!).itemAttributes, { id: "L-77", status: "active" });
+  const mapped = ZapXMLMapper.mapXmlItem(item!);
+  assert.equal(mapped.property.code, "L-77");
+  assert.equal(mapped.property.headline, "Casa & Jardim");
+  assert.ok(!mapped.warnings.some((w) => w.startsWith("xml_malformed")), mapped.warnings.join(","));
+});
+
+test("R4-08/R4-14: contact blocks do not leak fields and unknown status is reported", () => {
+  const scoped = ZapXMLMapper.mapXmlItem(
+    "<Imovel><ContactInfo><Numero>999</Numero><Status>Vendido</Status></ContactInfo><Logradouro>Rua A</Logradouro></Imovel>",
+  );
+  assert.equal(scoped.unit.address?.number, null);
+  assert.notEqual(scoped.property.property_status, "sold");
+
+  const unknown = ZapXMLMapper.mapXmlItem("<Imovel><Status>Banana</Status></Imovel>");
+  assert.ok(unknown.warnings.includes("status_unrecognized"));
+  assert.equal(unknown.property.property_status, "draft");
+});
+
+/* R4-09 — recibo imutável, IDs determinísticos e RawStore. */
+
+test("R4-09: deterministic ingestion ids, deep-cloned frozen payload and RawStore replay detection", () => {
+  const payload = { codigo: "K1", nested: { a: 1 } };
+  const input = { source_system: "kenlo" as const, source_record_id: "K1", payload, deterministic_id: true };
+  const first = RawReceiver.receive(input);
+  assert.match(first.ingestion_id, UUID_V5);
+  assert.equal(RawReceiver.receive(input).ingestion_id, first.ingestion_id);
+  assert.notEqual(RawReceiver.receive({ ...input, deterministic_id: false }).ingestion_id, first.ingestion_id);
+
+  payload.nested.a = 2;
+  assert.deepEqual(first.payload, { codigo: "K1", nested: { a: 1 } }, "the receipt never aliases the caller's object");
+  assert.throws(() => { (first.payload as Record<string, unknown>)["codigo"] = "X"; }, TypeError);
+
+  const store = new InMemoryRawStore();
+  assert.equal(store.putIfAbsent(first).inserted, true);
+  const replay = store.putIfAbsent(RawReceiver.receive({ ...input, payload: { codigo: "K1", nested: { a: 1 } } }));
+  assert.equal(replay.inserted, false);
+  assert.equal(replay.record.ingestion_id, first.ingestion_id);
+  assert.equal(store.putIfAbsent(RawReceiver.receive({ ...input, payload: { codigo: "K1", nested: { a: 3 } } })).inserted, true);
+  assert.equal(store.size, 2);
+
+  const kenloPayload = { codigo: "K77", unidade: "Apto 5", fotos: [{ url: "https://cdn.example.com/a.jpg" }] };
+  const a = KenloMapper.map(kenloPayload, { deterministic_ids: true });
+  const b = KenloMapper.map(kenloPayload, { deterministic_ids: true });
+  assert.equal(a.unit.id, b.unit.id);
+  assert.equal(a.property.id, b.property.id);
+  assert.equal(a.media_assets[0]?.id, b.media_assets[0]?.id);
+  assert.match(a.unit.id, UUID_V5);
+  assert.notEqual(KenloMapper.map(kenloPayload).unit.id, a.unit.id, "random ids remain the default");
+});
+
+/* R4-12 / R3-04 — DLQ sem PII. */
+
+test("R4-12: DLQ redacts personal data in payload and error message without mutating the input", () => {
+  const raw = {
+    codigo: "K1", valor: "R$ 1.000,00", cpf: "123.456.789-09", proprietario: { nome: "Fulano" },
+    contactEmail: "a@b.com", descricao: "Ligue (11) 98765-4321", nested: { owner_phone: "11 91234-5678" },
+  };
+  const record = DeadLetterQueue.enqueue({
+    source_system: "kenlo", raw_payload: raw, error_code: "MAPPING_ERROR",
+    error: new Error("CPF 123.456.789-09 inválido para joao@example.com"),
+  });
+  const stored = record.raw_payload as Record<string, unknown>;
+  assert.equal(stored["cpf"], REDACTED_VALUE);
+  assert.equal(stored["proprietario"], REDACTED_VALUE);
+  assert.equal(stored["contactEmail"], REDACTED_VALUE);
+  assert.deepEqual(stored["nested"], { owner_phone: REDACTED_VALUE });
+  assert.ok(!String(stored["descricao"]).includes("98765"));
+  assert.equal(stored["codigo"], "K1");
+  assert.equal(stored["valor"], "R$ 1.000,00");
+  assert.ok(!record.error_message.includes("123.456.789-09") && !record.error_message.includes("joao@"), record.error_message);
+  assert.match(record.raw_payload_sha256, /^[0-9a-f]{64}$/);
+  assert.equal(raw.cpf, "123.456.789-09", "input is not mutated");
+
+  const line = DeadLetterQueue.enqueue({
+    source_system: "csv_import", raw_payload: "Rua A;joao@example.com;123.456.789-09;R$ 1.000,00",
+    error_code: "CORRUPT_PAYLOAD", error: "bad row",
+  });
+  assert.equal(line.raw_payload, `Rua A;${REDACTED_VALUE};${REDACTED_VALUE};R$ 1.000,00`);
+  assert.deepEqual(redactPii({ tax_id: "1", list: [{ whatsapp: "x" }] }), { tax_id: REDACTED_VALUE, list: [{ whatsapp: REDACTED_VALUE }] });
+  for (const key of ["taxId", "tax_id", "contato_whatsapp", "password", "api_token", "owners"]) assert.equal(isPiiFieldName(key), true, key);
+  for (const key of ["valor", "headline", "codigo"]) assert.equal(isPiiFieldName(key), false, key);
+});
+
+test("R4-12: toSafeJSON omits the stack and terminal transitions clear the payload", () => {
+  const record = DeadLetterQueue.enqueue({
+    source_system: "kenlo", raw_payload: { codigo: "K2" }, error_code: "NETWORK_OR_TIMEOUT", error: new Error("timeout"),
+  });
+  assert.ok(record.error_stack);
+  const safe = DeadLetterQueue.toSafeJSON(record);
+  assert.ok(!("error_stack" in safe));
+  assert.ok(!JSON.stringify(safe).includes("runtime-hardening.test.ts"));
+
+  assert.deepEqual(DeadLetterQueue.recordRetryAttempt(record, "again").raw_payload, { codigo: "K2" });
+  const resolved = DeadLetterQueue.recordRetryAttempt(record, null);
+  assert.equal(resolved.raw_payload, null);
+  assert.equal(resolved.raw_payload_sha256, record.raw_payload_sha256);
+  const dropped = DeadLetterQueue.recordRetryAttempt(record, new Error("bad"), { error_code: "SCHEMA_VALIDATION_ERROR" });
+  assert.equal(dropped.status, "dropped");
+  assert.equal(dropped.raw_payload, null);
+
+  withTempDir((dir) => {
+    const file = join(dir, "bad.csv");
+    writeFileSync(file, "rua;numero\nRua A;1;extra;joao@example.com\n", "utf-8");
+    const result = PibrasCLI.runCsvImport(file);
+    const letter = result.dead_letters?.[0];
+    assert.ok(letter && !("error_stack" in letter));
+    assert.ok(!JSON.stringify(result.dead_letters).includes("joao@example.com"));
+  });
+});
+
+/* R4-14 — relógio injetável no polling. */
+
+test("R4-14: recordSuccess and recordFailure accept an injected clock", () => {
+  const job = PollingScheduler.createJob({ source_id: "clock", source_system: "kenlo", poll_interval_seconds: 60, base_backoff_seconds: 10 });
+  const run = PollingScheduler.acquireDeltaWindow(job, { now: new Date("2030-01-01T00:00:00.000Z"), force: true });
+  const done = PollingScheduler.recordSuccess(run.job, run.window!, 2, { now: new Date("2030-01-01T00:05:00.000Z") });
+  assert.equal(done.last_run_finished_at, "2030-01-01T00:05:00.000Z");
+  assert.equal(done.next_poll_at, "2030-01-01T00:06:00.000Z");
+
+  const run2 = PollingScheduler.acquireDeltaWindow(done, { now: new Date("2030-01-01T00:06:00.000Z") });
+  assert.ok(run2.window);
+  const failed = PollingScheduler.recordFailure(run2.job, "down", { lock_token: run2.window.lock_token, now: new Date("2030-01-01T00:07:00.000Z") });
+  assert.equal(failed.last_run_finished_at, "2030-01-01T00:07:00.000Z");
+  assert.equal(failed.next_poll_at, "2030-01-01T00:07:10.000Z");
+  assert.throws(() => PollingScheduler.recordSuccess(run2.job, run2.window!, 0, { now: new Date(NaN) }), RangeError);
+});
+
+/* R4-09 — runIngestionCycle. */
+
+const CYCLE_NOW = new Date("2030-02-01T00:00:00.000Z");
+const MOEMA = { bairro: "Moema", cidade: "São Paulo", estado: "SP" };
+
+test("R4-09: runIngestionCycle wires scheduler, RawStore, mapper, matcher, arbitrator and DLQ with per-item isolation", async () => {
+  const existing = KenloMapper.map({ codigo: "OLD-B", unidade: "Apto 21", endereco: { logradouro: "Rua Beta", numero: "20", ...MOEMA } }).unit;
+  const items = [
+    { payload: { codigo: "K-A", unidade: "Apto 11", endereco: { logradouro: "Rua Alfa", numero: "10", ...MOEMA } } },
+    { payload: { codigo: "K-B", unidade: "Apto 21", areaUtil: 95, endereco: { logradouro: "Rua Beta", numero: "20", ...MOEMA } } },
+    { payload: "garbage" },
+    { payload: { codigo: "K-D", unidade: "11", endereco: { logradouro: "R. Alfa", numero: "10", ...MOEMA } } },
+  ];
+  const store = new InMemoryRawStore();
+  const base = {
+    format: "kenlo" as const,
+    fetch: () => items,
+    raw_store: store,
+    inventory: [unitToMatchCandidate(existing)],
+    current_units: { [existing.id]: { data: { usable_area_m2: 100 }, trust_tier: TRUST_TIERS.mbras_internal } },
+    now: CYCLE_NOW,
+  };
+  const job = PollingScheduler.createJob({ source_id: "kenlo-1", source_system: "kenlo" });
+  const first = await runIngestionCycle({ ...base, job });
+
+  assert.equal(first.status, "completed");
+  assert.deepEqual(first.outcomes.map((o) => o.status), ["created", "merged", "failed", "merged"]);
+  assert.deepEqual({ ...first.counts }, { fetched: 4, created: 1, merged: 2, needs_review: 0, replay_skipped: 0, failed: 1 });
+  assert.equal(first.dead_letters[0]?.error_code, "SCHEMA_VALIDATION_ERROR");
+  assert.equal(first.outcomes[3]?.unit_id, first.outcomes[0]?.unit_id, "intra-batch duplicate merges into the unit created by item A");
+  const merged = first.outcomes[1]?.arbitration;
+  assert.equal(merged?.applied_data["usable_area_m2"], 100, "curated area survives a weaker source");
+  assert.equal(merged?.pending_change?.proposed["usable_area_m2"], 95);
+  assert.equal(first.job.status, "idle");
+  assert.equal(first.job.last_records_fetched, 4);
+  assert.equal(first.inventory.length, 2);
+
+  const replay = await runIngestionCycle({ ...base, job: first.job, force: true });
+  assert.deepEqual(replay.outcomes.map((o) => o.status), ["replay_skipped", "replay_skipped", "replay_skipped", "replay_skipped"]);
+  assert.equal(replay.dead_letters.length, 0, "a replayed invalid item is not quarantined twice");
+
+  const skipped = await runIngestionCycle({ ...base, job: first.job });
+  assert.equal(skipped.status, "skipped");
+
+  const broken = await runIngestionCycle({ ...base, job, fetch: () => { throw new Error("upstream 503"); } });
+  assert.equal(broken.status, "fetch_failed");
+  assert.equal(broken.job.consecutive_failures, 1);
+  assert.equal(broken.job.last_error, "upstream 503");
+});
+
+test("R4-08/R4-09: the cycle quarantines malformed XML items as CORRUPT_PAYLOAD", async () => {
+  const result = await runIngestionCycle({
+    job: PollingScheduler.createJob({ source_id: "zap-1", source_system: "zap_vivareal" }),
+    format: "zap_xml",
+    fetch: () => [{ payload: "<Imovel><CodigoImovel>Z1</CodigoImovel><Titulo>Cort" }, { payload: "<Imovel><CodigoImovel>Z2</CodigoImovel></Imovel>" }],
+    raw_store: new InMemoryRawStore(),
+    inventory: [],
+    now: CYCLE_NOW,
+  });
+  assert.deepEqual(result.outcomes.map((o) => o.status), ["failed", "created"]);
+  assert.equal(result.dead_letters[0]?.error_code, "CORRUPT_PAYLOAD");
+});
+
+/* R4-05 / R4-14 — recência com tier igual e chaves perigosas. */
+
+test("R4-05: at equal trust tier an older observation never overwrites newer data", () => {
+  const base = {
+    entity_type: "property" as const, entity_id: "p1",
+    current_data: { headline: "Fresh headline" },
+    current_trust_tier: TRUST_TIERS.external_primary,
+    current_updated_at: "2026-06-01T00:00:00.000Z",
+    incoming_data: { headline: "Old headline" },
+    incoming_source: "kenlo" as const,
+    incoming_trust_tier: TRUST_TIERS.external_primary,
+  };
+  const stale = SurvivorshipArbitrator.arbitrate({ ...base, incoming_observed_at: "2026-05-01T00:00:00.000Z" });
+  assert.deepEqual(stale.stale_fields, ["headline"]);
+  assert.equal(stale.applied_data["headline"], "Fresh headline");
+  assert.equal(stale.action, "noop");
+
+  const fresh = SurvivorshipArbitrator.arbitrate({ ...base, incoming_observed_at: "2026-07-01T00:00:00.000Z" });
+  assert.equal(fresh.applied_data["headline"], "Old headline");
+
+  const perField = SurvivorshipArbitrator.arbitrate({
+    ...base, incoming_observed_at: "2026-05-15T00:00:00.000Z", current_field_updated_at: { headline: "2026-05-20T00:00:00.000Z" },
+  });
+  assert.deepEqual(perField.stale_fields, ["headline"]);
+  assert.equal(SurvivorshipArbitrator.arbitrate(base).applied_data["headline"], "Old headline", "no timestamps: legacy behaviour");
+});
+
+test("R4-14: dangerous keys are blocked and never reach the merged object", () => {
+  const incoming = JSON.parse('{"__proto__": {"polluted": true}, "constructor": "x", "prototype": 1, "headline": "ok"}') as Record<string, unknown>;
+  const result = SurvivorshipArbitrator.arbitrate({
+    entity_type: "property", entity_id: "p1", current_data: { headline: "old" }, current_trust_tier: TRUST_TIERS.external_primary,
+    incoming_data: incoming, incoming_source: "kenlo", incoming_trust_tier: TRUST_TIERS.external_primary,
+  });
+  assert.deepEqual([...result.blocked_fields].sort(), ["__proto__", "constructor", "prototype"]);
+  assert.equal(result.applied_data["headline"], "ok");
+  assert.equal(Object.getPrototypeOf(result.applied_data), Object.prototype);
+  assert.equal(({} as Record<string, unknown>)["polluted"], undefined);
+
+  const created = SurvivorshipArbitrator.arbitrate({
+    entity_type: "property", entity_id: null, current_data: null, current_trust_tier: null,
+    incoming_data: incoming, incoming_source: "kenlo", incoming_trust_tier: TRUST_TIERS.external_primary,
+  });
+  assert.ok(!Object.hasOwn(created.applied_data, "__proto__"));
+  assert.ok(created.blocked_fields.includes("__proto__"));
+});
+
+/* R4-10 — uploader. */
+
+test("R4-10: upload size has an absolute ceiling and magic bytes are verified on request", () => {
+  const upload = (file: Buffer, contentType: string, extra: Record<string, unknown> = {}) => MediaUploader.processUpload({
+    file_buffer: file, original_filename: "f", content_type: contentType, scope: "property", entity_id: "prop-1",
+    provenance: PROVENANCE, ...extra,
+  });
+  assert.equal(MAX_ALLOWED_SIZE_BYTES, 50 * 1024 * 1024);
+  assert.throws(() => upload(Buffer.from("img"), "image/jpeg", { max_size_bytes: MAX_ALLOWED_SIZE_BYTES + 1 }), MediaUploadError);
+  assert.throws(() => upload(Buffer.alloc(11, 1), "image/jpeg", { max_size_bytes: 10 }), MediaUploadError);
+  assert.doesNotThrow(() => upload(Buffer.from("img"), "image/jpeg"), "legacy callers without verification still work");
+
+  assert.throws(() => upload(Buffer.from("img"), "image/jpeg", { verify_magic_bytes: true }), MediaUploadError);
+  const samples: Array<[Buffer, string]> = [
+    [Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), "image/jpeg"],
+    [Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]), "image/png"],
+    [Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WEBPVP8 ")]), "image/webp"],
+    [Buffer.from("%PDF-1.7\n"), "application/pdf"],
+    [Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypisom"), Buffer.alloc(4)]), "video/mp4"],
+  ];
+  for (const [bytes, mime] of samples) {
+    assert.equal(verifyMagicBytes(bytes, mime), true, mime);
+    assert.doesNotThrow(() => upload(bytes, mime, { verify_magic_bytes: true }), mime);
+  }
+  assert.equal(verifyMagicBytes(Buffer.from("%PDF-1.7"), "image/png"), false, "a PDF is not a PNG");
+  assert.equal(verifyMagicBytes(Buffer.from("x"), "constructor"), false);
+  assert.equal(isSupportedMediaContentType("constructor"), false);
+});
+
+/* R4-14 / R4-10 — processor: timeout e watermark encadeado. */
+
+test("R4-14: stale processing jobs are detected and released", () => {
+  const [job] = MediaProcessor.createImagePipeline({ media_asset_id: "a7", storage_key: "property/p/a.jpg" });
+  const t0 = Date.parse("2030-01-01T00:00:00.000Z");
+  const claimed = MediaProcessor.markProcessing(job!, { now: new Date(t0) });
+  assert.equal(MediaProcessor.isJobStale(claimed, { now: new Date(t0 + 10 * 60_000) }), false);
+  assert.equal(MediaProcessor.isJobStale(claimed, { now: new Date(t0 + 16 * 60_000) }), true);
+  assert.equal(MediaProcessor.isJobStale(claimed, { now: new Date(t0 + 2 * 60_000), timeout_seconds: 60 }), true);
+  assert.equal(MediaProcessor.isJobStale(job!), false, "pending jobs are never stale");
+  const released = MediaProcessor.releaseStaleJob(claimed, { now: new Date(t0 + 16 * 60_000) });
+  assert.equal(released.status, "pending");
+  assert.equal(released.attempts, 1);
+  assert.equal(released.started_at, null);
+  assert.match(released.error ?? "", /timeout/);
+});
+
+test("R4-10/R4-14: watermark is chained to the resized variant via depends_on_job_id", () => {
+  const params = { media_asset_id: "a9", storage_key: "property/p/a.jpg", watermark_channel: "portal" as const };
+  const jobs = MediaProcessor.createImagePipeline(params);
+  assert.equal(jobs.length, 6);
+  const gallery = jobs.find((j) => j.job_type === "resize" && j.params.target_width === 1200)!;
+  const watermark = jobs.find((j) => j.job_type === "watermark")!;
+  assert.equal(watermark.depends_on_job_id, gallery.id);
+  assert.equal(MediaProcessor.isRunnable(watermark, jobs), false);
+  assert.equal(MediaProcessor.resolveInputKey(watermark, jobs), null);
+  assert.throws(() => MediaProcessor.markProcessing(watermark, { jobs }), ProcessingJobStateError);
+
+  const doneGallery = MediaProcessor.recordSuccess(MediaProcessor.markProcessing(gallery), {
+    output_storage_key: "property/p/a_gallery.webp", output_url: "https://cdn.example.org/property/p/a_gallery.webp",
+  });
+  const updated = jobs.map((j) => (j.id === gallery.id ? doneGallery : j));
+  assert.equal(MediaProcessor.isRunnable(watermark, updated), true);
+  assert.equal(MediaProcessor.resolveInputKey(watermark, updated), "property/p/a_gallery.webp");
+  assert.deepEqual(MediaProcessor.filterNewJobs(jobs, MediaProcessor.createImagePipeline(params)), [], "chained keys stay idempotent");
+  assert.equal(MediaProcessor.createImagePipeline({ ...params, watermark_channel: "crm" }).length, 5);
+});
+
+/* R6-01 / R6-07 — CLI empacotável e multi-entidade. */
+
+test("R6-01: the CLI entrypoint starts with a node shebang", () => {
+  const firstLine = readFileSync(join(process.cwd(), "src/cli/pibras-cli.ts"), "utf-8").split("\n")[0];
+  assert.equal(firstLine, "#!/usr/bin/env node");
+});
+
+test("R6-07: validate --entity covers every exported entity schema", () => {
+  const entities = listValidatableEntities();
+  for (const name of ["Property", "Unit", "Building", "Listing", "ExposurePolicy", "DataSubjectRequest", "SharingEvent", "Party", "Ownership", "MediaAsset"]) {
+    assert.ok(entities.includes(name), `${name} missing from ${entities.join(",")}`);
+  }
+
+  withTempDir((dir) => {
+    const listing = {
+      id: "00000000-0000-4000-8000-0000000000a1", property_id: "00000000-0000-4000-8000-0000000000a2",
+      channel_id: "00000000-0000-4000-8000-0000000000a3", locale: "pt-BR", transaction_type: "sale",
+      price_display: "on_request", address_display: "approximate", media_selection: [], listing_status: "draft",
+      provenance: PROVENANCE, audit: { created_at: NOW, updated_at: NOW, version: 1, record_state: "draft" },
+    };
+    const listingFile = join(dir, "listing.json");
+    writeFileSync(listingFile, JSON.stringify([listing]));
+    const valid = PibrasCLI.runValidate(listingFile, { entity: "Listing" });
+    assert.equal(valid.success, true, JSON.stringify(valid.output));
+
+    writeFileSync(listingFile, JSON.stringify({ ...listing, price_display: "hidden" }));
+    const invalid = PibrasCLI.runValidate(listingFile, { entity: "Listing" });
+    assert.equal(invalid.success, false);
+    const issues = (invalid.output as { issues: Array<{ entity: string; path: string }> }).issues;
+    assert.ok(issues.some((i) => i.entity === "Listing" && i.path === "price_display"), JSON.stringify(issues));
+
+    const policyFile = join(dir, "policy.json");
+    writeFileSync(policyFile, JSON.stringify(publicPolicy()));
+    assert.equal(PibrasCLI.runValidate(policyFile, { entity: "ExposurePolicy" }).success, true);
+    writeFileSync(policyFile, JSON.stringify({ ...publicPolicy(), default_decision: "maybe" }));
+    assert.equal(PibrasCLI.runValidate(policyFile, { entity: "ExposurePolicy" }).success, false);
+    assert.equal(PibrasCLI.runValidate(policyFile, { entity: "Property" }).success, false, "a policy is not a Property");
+
+    const unknown = PibrasCLI.runValidate(policyFile, { entity: "Nope" });
+    assert.equal(unknown.success, false);
+    assert.match(unknown.message, /Available: .*ExposurePolicy/);
+    assert.equal(runPibrasCli(["validate", policyFile, "--entity"]), 1, "flag without a value is a usage error");
   });
 });

@@ -66,6 +66,11 @@ REQUIRED_CONFLICT_RESPONSES: Final = frozenset(
 # and 404 (missing resource).
 SECURITY_RESPONSES: Final = frozenset(("401", "403"))
 PARAMETERIZED_RESPONSES: Final = frozenset(("400", "404"))
+# src/api/server.ts parseJsonBody: missing/malformed body -> 400, body over
+# MAX_JSON_BODY_BYTES -> 413. Every operational POST reads a JSON body.
+OPERATIONAL_BODY_RESPONSES: Final = frozenset(("400", "413"))
+# Fields of the operational error envelope actually emitted by sendError().
+OPERATIONAL_ERROR_FIELDS: Final = frozenset(("success", "error", "code", "error_id"))
 PATH_TEMPLATE: Final = re.compile(r"\{([^{}]+)\}")
 HTTP_METHODS: Final = ("get", "post", "put", "patch", "delete")
 SUCCESS_STATUSES: Final = {
@@ -332,13 +337,15 @@ def validate_operation(method: str, path_name: str, operation_obj: YamlObject, s
     required_statuses: set[str] = set()
     if is_secured(operation_obj, spec):
         required_statuses |= set(SECURITY_RESPONSES)
-    normative = operation_obj.get("x-pibras-surface") == SURFACE_NORMATIVE
+    surface = operation_obj.get("x-pibras-surface")
     if PATH_TEMPLATE.search(path_name):
         required_statuses |= set(PARAMETERIZED_RESPONSES)
     if method != "get":
         failures.extend(validate_request_body(method, path_name, operation_obj))
-        if normative:
+        if surface == SURFACE_NORMATIVE:
             required_statuses.add("400")
+    if method == "post" and surface == SURFACE_OPERATIONAL:
+        required_statuses |= set(OPERATIONAL_BODY_RESPONSES)
     for status in sorted(required_statuses - responses.keys()):
         failures.append(CheckFailure(OPENAPI_PATH, f"{label} missing {status} response"))
     failures.extend(validate_path_parameters(path_name, operation_obj, spec, method))
@@ -418,6 +425,20 @@ def validate_info(spec: YamlObject, canonical_schema: YamlObject) -> list[CheckF
     return failures
 
 
+def validate_operational_error(spec: YamlObject) -> list[CheckFailure]:
+    """OperationalError must declare every field the reference server emits."""
+    schemas = components_section(spec, "schemas")
+    error = schemas.get("OperationalError")
+    if not isinstance(error, dict):
+        return [CheckFailure(OPENAPI_PATH, "components.schemas.OperationalError missing")]
+    properties = error.get("properties")
+    declared = set(properties) if isinstance(properties, dict) else set()
+    return [
+        CheckFailure(OPENAPI_PATH, f"OperationalError must declare {name!r} (emitted by src/api/server.ts)")
+        for name in sorted(OPERATIONAL_ERROR_FIELDS - declared)
+    ]
+
+
 def validate_policy_decision(spec: YamlObject) -> list[CheckFailure]:
     """Sharing decisions must speak the full PolicyDecision vocabulary."""
     schemas = components_section(spec, "schemas")
@@ -447,6 +468,7 @@ def validate_openapi() -> list[CheckFailure]:
     failures.extend(validate_error_fixtures(spec))
     failures.extend(validate_operations(spec))
     failures.extend(validate_server_routes(spec))
+    failures.extend(validate_operational_error(spec))
     failures.extend(validate_policy_decision(spec))
     for ref in references(spec):
         ref_failure = validate_ref(ref, spec, canonical_schema)

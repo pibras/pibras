@@ -20,7 +20,7 @@ import {
   sanitizeString,
   toOptionalText,
 } from "../../dedupe/normalizer.ts";
-import { RawReceiver } from "../raw-receiver.ts";
+import { RawReceiver, deriveEntityId } from "../raw-receiver.ts";
 
 export interface MappedEntityBundle {
   unit: Unit;
@@ -122,6 +122,33 @@ export function parseBRLToCentavos(val?: unknown): Money | undefined {
   else if (typeof val === "string") amount = decimalTextToCentavos(val);
   if (amount === undefined || !Number.isSafeInteger(amount)) return undefined;
   return { amount, currency: "BRL" };
+}
+
+export interface PriceParseOptions {
+  /**
+   * Aceita zero. Padrão false: preço de venda/locação "0,00" ou 0 vem de campo
+   * "consulte"/vazio e viraria anúncio por R$ 0 no portal (R4-04). Condomínio e
+   * IPTU podem ser zero e usam parseBRLToCentavos diretamente.
+   */
+  allowZero?: boolean | undefined;
+}
+
+/** Preço de venda/locação em centavos; exige valor > 0 salvo `allowZero`. */
+export function parsePriceCentavos(val?: unknown, options?: PriceParseOptions): Money | undefined {
+  const parsed = parseBRLToCentavos(val);
+  if (!parsed) return undefined;
+  if (parsed.amount === 0 && options?.allowZero !== true) return undefined;
+  return parsed;
+}
+
+/**
+ * Preço com diagnóstico: devolve o valor e, quando o campo veio preenchido e
+ * foi rejeitado, o aviso "<campo>_zero" ou "<campo>_unparseable".
+ */
+export function parsePriceField(raw: unknown, field: string): { money: Money | undefined; warning: string | null } {
+  const money = parsePriceCentavos(raw);
+  if (money !== undefined || raw === undefined || raw === null || raw === "") return { money, warning: null };
+  return { money, warning: parseBRLToCentavos(raw)?.amount === 0 ? `${field}_zero` : `${field}_unparseable` };
 }
 
 /**
@@ -304,19 +331,26 @@ export class GenericCSVMapper {
       source_system?: "csv_import" | "excel_import";
       tenant_id?: string;
       batch_id?: string;
+      /** Identificador estável da linha na origem (ex.: "line-12"). */
+      source_record_id?: string | undefined;
+      /** IDs de ingestão e de entidade derivados de (fonte, id, digest): replays geram os mesmos IDs. */
+      deterministic_ids?: boolean | undefined;
     }
   ): MappedEntityBundle {
     const row: Record<string, unknown> = rawRow !== null && typeof rawRow === "object" ? rawRow : {};
     const sourceSystem = options?.source_system ?? "csv_import";
+    const deterministic = options?.deterministic_ids === true;
     const receipt = RawReceiver.receive({
       source_system: sourceSystem,
+      source_record_id: options?.source_record_id,
       payload: row,
       sync_batch_id: options?.batch_id,
+      deterministic_id: deterministic,
     });
 
     const now = new Date().toISOString();
-    const unitId = randomUUID();
-    const propertyId = randomUUID();
+    const unitId = deterministic ? deriveEntityId(receipt, "unit") : randomUUID();
+    const propertyId = deterministic ? deriveEntityId(receipt, "property") : randomUUID();
     const warnings: string[] = [];
 
     const street = toOptionalText(pick(row, "rua", "endereco", "logradouro", "street"));
@@ -360,10 +394,13 @@ export class GenericCSVMapper {
 
     const condoFee = parseBRLToCentavos(pick(row, "condominio", "valor_condominio"));
     const iptuAnnual = parseBRLToCentavos(pick(row, "iptu", "iptu_anual"));
-    const rawPrice = pick(row, "valor", "preco_venda", "preco", "asking_price");
-    const askingPrice = parseBRLToCentavos(rawPrice);
-    if (rawPrice !== undefined && askingPrice === undefined) warnings.push("asking_price_unparseable");
-    const rentPrice = parseBRLToCentavos(pick(row, "aluguel", "valor_locacao", "preco_locacao", "rent_price"));
+    // Zero é aceito em condomínio e IPTU, mas não em preço de venda/locação.
+    const asking = parsePriceField(pick(row, "valor", "preco_venda", "preco", "asking_price"), "asking_price");
+    const rent = parsePriceField(pick(row, "aluguel", "valor_locacao", "preco_locacao", "rent_price"), "rent_price");
+    const askingPrice = asking.money;
+    const rentPrice = rent.money;
+    if (asking.warning) warnings.push(asking.warning);
+    if (rent.warning) warnings.push(rent.warning);
 
     const propertyType = classifyPropertyType(pick(row, "tipo", "tipo_imovel", "property_type"));
     if (!propertyType.recognized) warnings.push("property_type_unrecognized");

@@ -27,7 +27,7 @@ import {
   classifyTransactionType,
   classifyPropertyStatus,
 } from "./generic-csv-mapper.ts";
-import { RawReceiver } from "../raw-receiver.ts";
+import { RawReceiver, deriveEntityId } from "../raw-receiver.ts";
 
 export interface XMLItemParsed {
   code?: string | undefined;
@@ -63,6 +63,10 @@ export interface XMLItemParsed {
   longitude?: string | undefined;
   photoUrls: string[];
   features: string[];
+  /** Atributos do elemento do item (ex.: <Listing id="X" status="active">). */
+  itemAttributes?: Record<string, string> | undefined;
+  /** Diagnósticos de malformação do fragmento. */
+  diagnostics?: XmlDiagnostic[] | undefined;
 }
 
 export interface ZapXMLMappedBundle {
@@ -70,6 +74,8 @@ export interface ZapXMLMappedBundle {
   property: Property;
   media_assets: MediaAsset[];
   raw_receipt: ReturnType<typeof RawReceiver.receive>;
+  /** Avisos de qualidade (inclui "xml_malformed:<código>" e "status_unrecognized"). */
+  warnings: string[];
 }
 
 /* ------------------------------------------------------------------ *
@@ -87,15 +93,30 @@ export const MAX_XML_INPUT_BYTES = 5 * 1024 * 1024;
 const MAX_XML_DEPTH = 64;
 const MAX_XML_ELEMENTS = 200_000;
 
+const MAX_XML_DIAGNOSTICS = 50;
+
+/** Malformação detectada pelo scanner (R4-08). */
+export type XmlDiagnosticCode = "unterminated_tag" | "unmatched_closing_tag" | "unclosed_elements";
+
+export interface XmlDiagnostic {
+  code: XmlDiagnosticCode;
+  /** Offset (em caracteres) onde o problema foi detectado. */
+  position: number;
+  detail: string;
+}
+
 export class XmlInputError extends Error {
-  public constructor(message: string) {
+  public readonly diagnostics: readonly XmlDiagnostic[];
+
+  public constructor(message: string, diagnostics: readonly XmlDiagnostic[] = []) {
     super(message);
     this.name = "XmlInputError";
+    this.diagnostics = diagnostics;
   }
 }
 
 export interface XmlElementNode {
-  /** Nome em minúsculas, para comparação case-insensitive. */
+  /** Nome local em minúsculas, sem prefixo de namespace ("ns:Tag" -> "tag"). */
   key: string;
   /** Atributos com nome em minúsculas e valor já decodificado. */
   attributes: Record<string, string>;
@@ -104,6 +125,16 @@ export interface XmlElementNode {
   text: string;
   innerStart: number;
   innerEnd: number;
+  /** Offset do "<" de abertura. */
+  outerStart?: number | undefined;
+  /** Offset logo após o fechamento (ou fim da entrada, se não fechado). */
+  outerEnd?: number | undefined;
+}
+
+export interface XmlParseResult {
+  root: XmlElementNode;
+  /** Até MAX_XML_DIAGNOSTICS ocorrências, na ordem do documento. */
+  diagnostics: XmlDiagnostic[];
 }
 
 const XML_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'" };
@@ -169,11 +200,16 @@ type OpenTagScan =
   | { kind: "not_a_tag" }
   | { kind: "unterminated" };
 
+/** Nome local de um nome qualificado: "ns:Listing" -> "listing". */
+function localElementKey(qualifiedName: string): string {
+  return qualifiedName.slice(qualifiedName.lastIndexOf(":") + 1).toLowerCase();
+}
+
 function scanOpenTag(xml: string, start: number): OpenTagScan {
   if (!isNameStart(xml[start + 1])) return { kind: "not_a_tag" };
   let i = start + 1;
   while (i < xml.length && isNameChar(xml[i])) i++;
-  const key = xml.slice(start + 1, i).toLowerCase();
+  const key = localElementKey(xml.slice(start + 1, i));
   const attrStart = i;
   let quote: string | null = null;
   for (; i < xml.length; i++) {
@@ -191,20 +227,36 @@ function scanOpenTag(xml: string, start: number): OpenTagScan {
   return { kind: "unterminated" };
 }
 
-function newNode(key: string, attributes: Record<string, string>, innerStart: number): XmlElementNode {
-  return { key, attributes, children: [], text: "", innerStart, innerEnd: innerStart };
+function newNode(key: string, attributes: Record<string, string>, innerStart: number, outerStart: number): XmlElementNode {
+  return { key, attributes, children: [], text: "", innerStart, innerEnd: innerStart, outerStart, outerEnd: innerStart };
 }
 
 /**
  * Converte XML em árvore leve de elementos. Tolerante a tags não fechadas
- * (fechadas no fim) e a fechamentos órfãos (ignorados).
+ * (fechadas no fim) e a fechamentos órfãos (ignorados). Para saber se a
+ * entrada estava malformada, use parseXmlDocumentWithDiagnostics.
  */
 export function parseXmlDocument(xml: string): XmlElementNode {
+  return parseXmlDocumentWithDiagnostics(xml).root;
+}
+
+/**
+ * Como parseXmlDocument, mas devolve também os diagnósticos de malformação:
+ * tag sem ">" (`unterminated_tag`), fechamento sem abertura correspondente
+ * (`unmatched_closing_tag`) e elementos fechados implicitamente ou ainda
+ * abertos no fim da entrada (`unclosed_elements`). Um feed truncado no
+ * download sempre produz pelo menos um diagnóstico.
+ */
+export function parseXmlDocumentWithDiagnostics(xml: string): XmlParseResult {
   const source = toText(xml);
   assertXmlSize(source);
   const length = source.length;
-  const root = newNode("#root", {}, 0);
+  const root = newNode("#root", {}, 0, 0);
   const stack: XmlElementNode[] = [root];
+  const diagnostics: XmlDiagnostic[] = [];
+  const report = (code: XmlDiagnosticCode, position: number, detail: string): void => {
+    if (diagnostics.length < MAX_XML_DIAGNOSTICS) diagnostics.push({ code, position, detail });
+  };
   let elementCount = 0;
   let i = 0;
 
@@ -240,14 +292,23 @@ export function parseXmlDocument(xml: string): XmlElementNode {
     }
     if (source.startsWith("</", i)) {
       const end = source.indexOf(">", i + 2);
-      if (end === -1) break;
-      closeElement(stack, source.slice(i + 2, end).trim().toLowerCase(), i);
+      if (end === -1) {
+        report("unterminated_tag", i, "closing tag without '>'");
+        break;
+      }
+      const key = localElementKey(source.slice(i + 2, end).trim());
+      const closed = closeElement(stack, key, i, end + 1);
+      if (closed === null) report("unmatched_closing_tag", i, `</${key}> has no matching open element`);
+      else if (closed.length > 0) report("unclosed_elements", i, `implicitly closed by </${key}>: ${closed.join(", ")}`);
       i = end + 1;
       continue;
     }
 
     const scan = scanOpenTag(source, i);
-    if (scan.kind === "unterminated") break;
+    if (scan.kind === "unterminated") {
+      report("unterminated_tag", i, "open tag without '>'");
+      break;
+    }
     if (scan.kind === "not_a_tag") {
       current().text += "<";
       i += 1;
@@ -255,7 +316,7 @@ export function parseXmlDocument(xml: string): XmlElementNode {
     }
     elementCount++;
     if (elementCount > MAX_XML_ELEMENTS) throw new XmlInputError(`XML exceeds ${MAX_XML_ELEMENTS} elements`);
-    const node = newNode(scan.key, scan.attributes, scan.end + 1);
+    const node = newNode(scan.key, scan.attributes, scan.end + 1, i);
     current().children.push(node);
     if (!scan.selfClosing) {
       stack.push(node);
@@ -264,24 +325,42 @@ export function parseXmlDocument(xml: string): XmlElementNode {
     i = scan.end + 1;
   }
 
+  if (stack.length > 1) {
+    const open = stack.slice(1).map((node) => node.key);
+    report("unclosed_elements", length, `open at end of input: ${open.slice(0, 10).join(", ")}${open.length > 10 ? ", ..." : ""}`);
+  }
   for (let depth = stack.length - 1; depth >= 1; depth--) {
     const open = stack[depth];
-    if (open) open.innerEnd = length;
+    if (open) {
+      open.innerEnd = length;
+      open.outerEnd = length;
+    }
   }
   root.innerEnd = length;
-  return root;
+  root.outerEnd = length;
+  return { root, diagnostics };
 }
 
-function closeElement(stack: XmlElementNode[], key: string, position: number): void {
+/**
+ * Fecha o elemento aberto mais interno com o nome. Devolve os nomes dos
+ * elementos internos fechados implicitamente, ou null quando não há
+ * elemento aberto com esse nome (fechamento órfão, ignorado).
+ */
+function closeElement(stack: XmlElementNode[], key: string, position: number, closeEnd: number): string[] | null {
   for (let depth = stack.length - 1; depth >= 1; depth--) {
     if (stack[depth]?.key !== key) continue;
+    const implicitlyClosed: string[] = [];
     for (let inner = stack.length - 1; inner >= depth; inner--) {
       const node = stack[inner];
-      if (node) node.innerEnd = position;
+      if (!node) continue;
+      node.innerEnd = position;
+      node.outerEnd = inner === depth ? closeEnd : position;
+      if (inner !== depth) implicitlyClosed.push(node.key);
     }
     stack.length = depth;
-    return;
+    return implicitlyClosed;
   }
+  return null;
 }
 
 /** Busca em profundidade (ordem do documento) do primeiro elemento com o nome. */
@@ -426,9 +505,36 @@ function collectFeatures(item: XmlElementNode): string[] {
   return features;
 }
 
+/**
+ * Blocos aninhados cujos campos homônimos (Numero, Status, Tipo, Price) não
+ * descrevem o imóvel: contato do anunciante e simulação de financiamento.
+ * As buscas de campo do item não descem neles (R4-08).
+ */
+const NON_PROPERTY_CONTAINERS: ReadonlySet<string> = new Set([
+  "contactinfo", "contact", "contato", "anunciante", "advertiser", "corretor", "broker",
+  "imobiliaria", "financiamento", "financing",
+]);
+
+/** Primeiro elemento com o nome, sem descer em blocos de contato/financiamento. */
+function findFirstFieldElement(node: XmlElementNode, tagName: string): XmlElementNode | undefined {
+  const key = tagName.toLowerCase();
+  const pending: XmlElementNode[] = [...node.children].reverse();
+  while (pending.length > 0) {
+    const next = pending.pop();
+    if (!next) break;
+    if (next.key === key) return next;
+    if (NON_PROPERTY_CONTAINERS.has(next.key)) continue;
+    for (let idx = next.children.length - 1; idx >= 0; idx--) {
+      const child = next.children[idx];
+      if (child) pending.push(child);
+    }
+  }
+  return undefined;
+}
+
 function firstLeaf(item: XmlElementNode, ...tagNames: string[]): string | undefined {
   for (const name of tagNames) {
-    const text = leafText(findFirstElement(item, name));
+    const text = leafText(findFirstFieldElement(item, name));
     if (text !== undefined) return text;
   }
   return undefined;
@@ -436,10 +542,23 @@ function firstLeaf(item: XmlElementNode, ...tagNames: string[]): string | undefi
 
 function firstElement(item: XmlElementNode, ...tagNames: string[]): XmlElementNode | undefined {
   for (const name of tagNames) {
-    const node = findFirstElement(item, name);
+    const node = findFirstFieldElement(item, name);
     if (node && leafText(node) !== undefined) return node;
   }
   return undefined;
+}
+
+/** Elementos que delimitam um imóvel dentro de um feed. */
+const ITEM_ELEMENT_KEYS: readonly string[] = ["listing", "imovel", "property"];
+
+/** O elemento do item quando o fragmento o inclui ("<Listing id=..>...</Listing>"). */
+function itemElement(root: XmlElementNode): XmlElementNode | undefined {
+  const [only, ...others] = root.children;
+  return only && others.length === 0 && ITEM_ELEMENT_KEYS.includes(only.key) ? only : undefined;
+}
+
+function describeDiagnostics(diagnostics: readonly XmlDiagnostic[]): string {
+  return diagnostics.slice(0, 3).map((d) => `${d.code}@${d.position}: ${d.detail}`).join("; ");
 }
 
 function parseCoordinate(val: string | undefined, limit: number): number | null {
@@ -454,6 +573,11 @@ function priceWithCurrency(raw: string | undefined, currency: string | undefined
     if (raw !== undefined) warnings.push("price_unparseable");
     return undefined;
   }
+  // Preço de venda/locação zero vem de "consulte": nunca vira anúncio por R$ 0 (R4-04).
+  if (parsed.amount === 0) {
+    warnings.push("price_zero");
+    return undefined;
+  }
   const declared = currency?.trim().toUpperCase();
   if (!declared || declared === "BRL" || declared === "R$") return parsed;
   if (declared === "USD" || declared === "EUR") return { amount: parsed.amount, currency: declared };
@@ -466,23 +590,42 @@ export class ZapXMLMapper {
    * Extrai blocos individuais de imóveis de um feed XML completo (ZAP, VivaReal, OLX ou PIBRAS).
    * Lança XmlInputError quando o feed excede MAX_XML_INPUT_BYTES.
    */
-  public static splitXmlItems(xmlContent: string): string[] {
+  public static splitXmlItems(xmlContent: string, options?: { strict?: boolean | undefined }): string[] {
+    return ZapXMLMapper.splitXmlItemsWithDiagnostics(xmlContent, options).items;
+  }
+
+  /**
+   * Como splitXmlItems, mas devolve os diagnósticos do feed inteiro. Cada item
+   * é devolvido com o próprio elemento ("<Listing id=..>...</Listing>"), para
+   * preservar os atributos dele. Com `strict: true`, um feed malformado lança
+   * XmlInputError em vez de produzir itens possivelmente truncados.
+   */
+  public static splitXmlItemsWithDiagnostics(
+    xmlContent: string,
+    options?: { strict?: boolean | undefined },
+  ): { items: string[]; diagnostics: XmlDiagnostic[] } {
     const source = toText(xmlContent);
-    const root = parseXmlDocument(source);
-    for (const tag of ["Listing", "Imovel", "Property"]) {
-      const items = findOutermostElements(root, tag)
-        .map((node) => source.slice(node.innerStart, node.innerEnd).trim())
-        .filter((content) => content.length > 0);
-      if (items.length > 0) return items;
+    const { root, diagnostics } = parseXmlDocumentWithDiagnostics(source);
+    if (options?.strict === true && diagnostics.length > 0) {
+      throw new XmlInputError(`Malformed XML feed: ${describeDiagnostics(diagnostics)}`, diagnostics);
     }
-    return [];
+    for (const tag of ITEM_ELEMENT_KEYS) {
+      const items = findOutermostElements(root, tag)
+        .filter((node) => source.slice(node.innerStart, node.innerEnd).trim().length > 0 || Object.keys(node.attributes).length > 0)
+        .map((node) => source.slice(node.outerStart ?? node.innerStart, node.outerEnd ?? node.innerEnd).trim());
+      if (items.length > 0) return { items, diagnostics };
+    }
+    return { items: [], diagnostics };
   }
 
   /**
    * Converte um fragmento XML de um imóvel em dados estruturados.
    */
   public static parseItem(itemXml: string): XMLItemParsed {
-    const item = parseXmlDocument(toText(itemXml));
+    const { root, diagnostics } = parseXmlDocumentWithDiagnostics(toText(itemXml));
+    const item = root;
+    const itemAttributes = { ...(itemElement(root)?.attributes ?? {}) };
+    const attributeCode = itemAttributes["id"] ?? itemAttributes["codigo"] ?? itemAttributes["code"] ?? itemAttributes["externalid"];
 
     const priceSaleNode = firstElement(item, "PrecoVenda", "ValorVenda", "Price", "ListPrice", "SalePrice");
     const priceRentNode = firstElement(item, "PrecoLocacao", "ValorLocacao", "RentPrice", "RentalPrice");
@@ -491,7 +634,9 @@ export class ZapXMLMapper {
     const stateNode = firstElement(item, "UF", "Estado", "State");
 
     return {
-      code: firstLeaf(item, "ExternalId", "CodigoImovel", "ListingID", "Code"),
+      code: firstLeaf(item, "ExternalId", "CodigoImovel", "ListingID", "Code") ?? (attributeCode?.trim() || undefined),
+      itemAttributes,
+      diagnostics,
       propertyType: firstLeaf(item, "TipoImovel", "PropertyType", "Tipo"),
       transactionType: firstLeaf(item, "TransactionType", "Finalidade", "TipoNegocio"),
       status: firstLeaf(item, "Status", "StatusImovel", "Situacao"),
@@ -532,11 +677,27 @@ export class ZapXMLMapper {
    * Mapeia um fragmento XML para as entidades canônicas PIBRAS.
    * Itens de feed entram com `published: false` — publicação exige aprovação.
    */
-  public static mapXmlItem(itemXml: string, options?: { batch_id?: string; source_system?: "zap_vivareal" | "olx" | "xml_generic" }): ZapXMLMappedBundle {
+  public static mapXmlItem(
+    itemXml: string,
+    options?: {
+      batch_id?: string;
+      source_system?: "zap_vivareal" | "olx" | "xml_generic";
+      /** Lança XmlInputError (com diagnostics) se o fragmento estiver malformado. */
+      strict?: boolean | undefined;
+      /** IDs de ingestão e de entidade derivados de (fonte, código, digest). */
+      deterministic_ids?: boolean | undefined;
+    },
+  ): ZapXMLMappedBundle {
     const sourceSystem = options?.source_system ?? "zap_vivareal";
+    const deterministic = options?.deterministic_ids === true;
     const rawXml = toText(itemXml);
     const parsed = this.parseItem(rawXml);
-    const warnings: string[] = [];
+    const diagnostics = parsed.diagnostics ?? [];
+    if (options?.strict === true && diagnostics.length > 0) {
+      throw new XmlInputError(`Malformed XML item: ${describeDiagnostics(diagnostics)}`, diagnostics);
+    }
+    // Item truncado ou malformado: entra com aviso explícito, nunca em silêncio.
+    const warnings: string[] = [...new Set(diagnostics.map((d) => `xml_malformed:${d.code}`))];
 
     // O digest é calculado sobre o XML original, não sobre a interpretação,
     // para que a prova de origem seja reproduzível a partir do feed.
@@ -545,11 +706,12 @@ export class ZapXMLMapper {
       source_record_id: parsed.code,
       payload: { raw_xml: rawXml },
       sync_batch_id: options?.batch_id,
+      deterministic_id: deterministic,
     });
 
     const now = new Date().toISOString();
-    const unitId = randomUUID();
-    const propertyId = randomUUID();
+    const unitId = deterministic ? deriveEntityId(receipt, "unit") : randomUUID();
+    const propertyId = deterministic ? deriveEntityId(receipt, "property") : randomUUID();
 
     const state = normalizeUF(parsed.state);
     if (parsed.state !== undefined && state === null) warnings.push("state_unrecognized");
@@ -610,6 +772,7 @@ export class ZapXMLMapper {
     if (!propertyType.recognized) warnings.push("property_type_unrecognized");
     const transaction = classifyTransactionType(parsed.transactionType);
     const status = classifyPropertyStatus(parsed.status);
+    if (parsed.status !== undefined && !status.recognized) warnings.push("status_unrecognized");
 
     const audit: AuditStamp = {
       created_at: now,
@@ -681,7 +844,7 @@ export class ZapXMLMapper {
     };
 
     const mediaAssets: MediaAsset[] = parsed.photoUrls.map((url, idx) => ({
-      id: randomUUID(),
+      id: deterministic ? deriveEntityId(receipt, `media:${idx}`) : randomUUID(),
       scope: "property",
       property_id: propertyId,
       unit_id: unitId,
@@ -708,6 +871,7 @@ export class ZapXMLMapper {
       property,
       media_assets: mediaAssets,
       raw_receipt: receipt,
+      warnings,
     };
   }
 }

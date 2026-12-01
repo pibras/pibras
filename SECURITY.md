@@ -40,6 +40,34 @@ operador) e produtos proprietários de patrocinadores (reporte ao fornecedor).
    detalhes técnicos**, com o título "Pedido de canal privado de segurança". O
    mantenedor responde com um canal privado.
 
+### Contato alternativo
+
+O reporte privado do GitHub depende de um recurso da plataforma e de um único
+mantenedor. Para que um relato não fique sem destino se o recurso estiver
+desligado ou a conta do mantenedor estiver indisponível:
+
+1. **Processo documentado.** O pedido de canal privado do item 2 é o canal
+   alternativo oficial. Ele não exige que o relato técnico seja público, e a
+   issue só precisa conter o título e uma forma de resposta (por exemplo, "responda
+   pelo comentário da issue"). O mantenedor combina o canal privado a partir
+   dela.
+2. **Contato direto.** O mantenedor listado em [`MAINTAINERS.md`](MAINTAINERS.md)
+   também é contato de segurança. Quando o handle público do mantenedor for
+   registrado ali, ele pode ser contatado por mensagem direta na plataforma
+   **apenas para pedir o canal privado**, nunca para enviar o relato técnico por
+   um meio sem criptografia que o reporte não controle.
+3. **Endereço de e-mail dedicado.** Ainda **não existe** um endereço de e-mail
+   de segurança verificado para este projeto, e nenhum será divulgado antes de
+   estar provisionado e testado. Quando existir, ele será acrescentado aqui e
+   em `MAINTAINERS.md`, por PR. Não envie relatos para endereços que não
+   estejam listados neste arquivo.
+
+**Limitação conhecida.** Com um único mantenedor, não há pessoa de reserva para
+receber um relato sobre o próprio mantenedor, nem para cobrir ausências longas.
+Os prazos de referência abaixo valem sobre essa limitação, e a transição para
+dois ou mais mantenedores independentes antes da v1.0.0 (`MAINTAINERS.md`) deve
+incluir um canal de segurança com mais de uma pessoa.
+
 Inclua no reporte:
 
 - versão ou commit afetado;

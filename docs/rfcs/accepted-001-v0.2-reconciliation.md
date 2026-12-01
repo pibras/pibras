@@ -244,6 +244,46 @@ antecipar o número da versão não anteciparia a maturidade.
 | N4 | Tabela aditiva: "34 objetos passam a `.strict()`" | Medido: `3d8d01a` acrescentou **35** ocorrências de `.strict()` em `types/mbras.ts` (a mensagem do commit cita 34 schemas). Com as 8 que já existiam, há **43** ocorrências em `5411f62`. O gate `PIBRAS-PAR-006` cobre todas | Contagem corrigida |
 | N5 | Classificação de `property_public` e das mudanças Zod como "aditivas" | Correta para o contrato JSON Schema canônico. Para quem publicava a partir de `property_full`, que a v0.1.0 descrevia como "view de leitura (site / portais / CRM)", e para quem dependia da tolerância do SDK Zod, o efeito é incompatível. O guia de migração trata esses itens como B5, com o rigor das breaking | Esclarecido |
 | N6 | §Plano de migração, consulta de soma de `ownership` | A consulta sugerida só cobre o eixo `unit_id`. O guia (B3) cobre `unit_id` e `property_id` e explica que o trigger diferido não revalida linhas preexistentes | Corrigido no guia |
-| N7 | §Testes de conformidade: "Todos rodam em CI a cada PR", incluindo `tests/postgres/property_public.sql` | Na aceitação e em `5411f62`, o CI aplicava `db/schema.sql`, mas **não** executava `tests/postgres/property_public.sql`. O caso default-deny exigido por `RFC_PROCESS.md` só era verificado localmente. A integração ao job `contracts` cabe à frente M5 da rodada de remediação `pibras-improve-20261201-0057`; confira `.github/workflows/ci.yml` na revisão em uso | Aberto até o merge de M5 |
+| N7 | §Testes de conformidade: "Todos rodam em CI a cada PR", incluindo `tests/postgres/property_public.sql` | Na aceitação e em `5411f62`, o CI aplicava `db/schema.sql`, mas **não** executava `tests/postgres/property_public.sql`. O caso default-deny exigido por `RFC_PROCESS.md` só era verificado localmente. A integração ao job `contracts` cabe à frente M5 da rodada de remediação `pibras-improve-20261201-0057`; confira `.github/workflows/ci.yml` na revisão em uso | Resolvido em `5ca1228` (ver "Fechamento das erratas N7 e N9") |
 | N8 | Questão aberta 3: "`LICENSE` continua com 'License decision pending'" | Superado: licença dual Apache-2.0 + CC BY 4.0 adotada em 2026-08-23 (gate `legal`, `phase: legal_approved`), e licenciante nomeado em `LICENSE` em 2026-12-01. A adoção foi uma aprovação do mantenedor, sem parecer jurídico externo (`GOVERNANCE.md`) | Superado |
-| N9 | Proposta, item 2: "`README.md` passa a apontar a v0.2 como fonte de verdade, movendo a v0.1.0 para histórico" | `docs/VERSIONING.md` e `docs/PIBRAS-STANDARD-v0.2.md` declaram desde 2026-12-01 a v0.2 como única fonte normativa e a v0.1.0 como baseline histórica / compatibilidade v1. Em `5411f62`, o índice do `README.md` ainda chamava `PROPERTY-STANDARD-v0.1.md` de "fonte de verdade" (linha 14). Corrigir isso cabe à frente M6 | Aberto até o merge de M6 |
+| N9 | Proposta, item 2: "`README.md` passa a apontar a v0.2 como fonte de verdade, movendo a v0.1.0 para histórico" | `docs/VERSIONING.md` e `docs/PIBRAS-STANDARD-v0.2.md` declaram desde 2026-12-01 a v0.2 como única fonte normativa e a v0.1.0 como baseline histórica / compatibilidade v1. Em `5411f62`, o índice do `README.md` ainda chamava `PROPERTY-STANDARD-v0.1.md` de "fonte de verdade" (linha 14). Corrigir isso cabe à frente M6 | Resolvido em `5ca1228` (ver "Fechamento das erratas N7 e N9") |
+| N10 | Metadados da RFC: a tabela "Metadados" não segue o template de `RFC_PROCESS.md` (§Template) | O template exige `Autor(es) e afiliação`, `Conflito de interesses declarado`, `Revisão pública` e `Regra de quórum`. Esta RFC não os traz, porque foi aceita antes de o template existir. Preenchimento retroativo na seção "Metadados retroativos (precedente)" abaixo | Esclarecido (precedente) |
+
+### Fechamento das erratas N7 e N9
+
+Verificação feita em 2026-12-01 contra a revisão `5ca1228`. As linhas N7 e N9
+foram fechadas por **nota de errata**: o texto aceito desta RFC, a decisão e o
+`review_reference` não foram alterados.
+
+- **N7, resolvido em `5ca1228`.** O job `contracts` de
+  `.github/workflows/ci.yml` aplica `db/schema.sql` a um PostgreSQL 16 limpo e,
+  em seguida, executa `tests/postgres/property_public.sql` com
+  `-v ON_ERROR_STOP=1` (passo "Run property_public behavioral test on
+  PostgreSQL 16"). O caso default-deny exigido por `RFC_PROCESS.md` deixou de
+  ser verificado só localmente. A afirmação "Todos rodam em CI a cada PR" passa
+  a ser verdadeira também para o gate de banco real. O CI continua **sem**
+  executar o SQL de migração B1 a B5 do guia (`docs/REPOSITORY.md`, tabela de
+  controles).
+- **N9, resolvido em `5ca1228`.** `README.md` aponta
+  `docs/PIBRAS-STANDARD-v0.2.md` como norma vigente (linha de abertura e
+  "Regra de precedência" do índice de autoridade) e classifica
+  `docs/PROPERTY-STANDARD-v0.1.md` como baseline histórica. A frase de
+  `5411f62` que o chamava de "fonte de verdade" foi removida.
+
+### Metadados retroativos (precedente)
+
+Registro **acrescentado** em 2026-12-01, conforme a regra de errata de
+`RFC_PROCESS.md`. Os campos abaixo não existiam no template quando a RFC foi
+aceita. Eles não alteram a decisão nem o `review_reference`, e não foram
+declarados à época: o precedente vale como exceção única, anterior a
+2026-12-01.
+
+| Campo do template | Valor retroativo |
+|---|---|
+| Autor(es) e afiliação | Não declarado à época (precedente). O único aprovador registrado é Ronaldo, mantenedor (`MAINTAINERS.md`) |
+| Conflito de interesses declarado | Não declarado à época (precedente). A RFC beneficia a implementação de referência mantida pelos patrocinadores iniciais; a política vigente está em `GOVERNANCE.md` (§Conflito de interesses) |
+| Revisão pública | Pull request #9 (`review_reference` em `governance/release-policy.yaml`, gate `rfc`). A janela mínima de 14 dias não era exigida na data |
+| Regra de quórum | Regra de mantenedor único, aprovação registrada com referência imutável. A formalização veio depois, em `RFC_PROCESS.md` |
+
+Toda RFC `accepted-*` posterior a 2026-12-01 deve trazer esses campos no
+cabeçalho. Um lint automático desse requisito ainda não existe.

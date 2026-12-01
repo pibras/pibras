@@ -125,7 +125,11 @@ Permanecem como roadmap (não implementados): `PolicyDecisionResult`/`applied_ru
 ## Encerramento — status dos itens em 2026-12-01
 
 Este addendum foi verificado contra a revisão `5411f62`, lendo diretamente
-schema, DDL, runner e `src/`. Ele não altera o caráter histórico do documento.
+schema, DDL, runner e `src/`, e **reconferido em 2026-12-01 contra `5ca1228`**.
+Na reconferência, as referências por número de linha foram trocadas por nomes
+estáveis (`$defs/...`, tabelas e colunas do DDL, mensagens do runner), porque os
+números mudavam a cada alteração do schema, do DDL ou do runner. Ele não altera
+o caráter histórico do documento.
 Os itens **ABERTO** e **PARCIAL** seguem rastreados em
 `docs/PIBRAS-STANDARD-v0.2.md` §20 e §14.2.1. A fonte normativa vigente é
 `docs/PIBRAS-STANDARD-v0.2.md` (ver `docs/VERSIONING.md`).
@@ -141,25 +145,25 @@ Legenda:
 
 | Item | Status | Evidência |
 |---|---|---|
-| Sem `FormatChecker` | RESOLVIDO | `scripts/validate_conformance.py:445` |
-| `projection_expectation` decorativa | RESOLVIDO | `scripts/validate_conformance.py:242` e seguintes (atualização de 2026-06-21) |
-| XML não-defensivo | RESOLVIDO | `except ET.ParseError` em `scripts/validate_conformance.py:275`; o vazamento numérico sob `on_request` é barrado (`:245`) |
-| Fixture `invalid` sem `schema_ref` | RESOLVIDO | Todo caso com `schema` em `applies_to` precisa declarar `schema_ref` (`scripts/validate_conformance.py:419-420`) |
+| Sem `FormatChecker` | RESOLVIDO | `scripts/validate_conformance.py` constrói o validador com `format_checker=Draft202012Validator.FORMAT_CHECKER` |
+| `projection_expectation` decorativa | RESOLVIDO | Executor de `projection_expectation` em `scripts/validate_conformance.py` (atualização de 2026-06-21); falha de caso sem executor é reportada |
+| XML não-defensivo | RESOLVIDO | `except ET.ParseError` no validador de feed de `scripts/validate_conformance.py`; o vazamento numérico sob `on_request` é barrado |
+| Fixture `invalid` sem `schema_ref` | RESOLVIDO | Todo caso com `schema` em `applies_to` precisa declarar `schema_ref`; o runner falha com "schema case must declare schema_ref" |
 | Ramo `default_decision` sem cobertura | RESOLVIDO | `tests/golden/exposure-policy.default-deny.json` (atualização de 2026-06-21) |
 
 ### Pendências de contrato
 
 | Item | Status | Evidência |
 |---|---|---|
-| `AuditEvent.id` `integer` vs `BIGINT` | ABERTO | `schema/mbras.schema.json:774` (`integer`); `db/schema.sql:1108` (`BIGINT`) |
-| `ExposureRule.id` opcional vs PK NOT NULL | ABERTO | `schema/mbras.schema.json:619` (`required` só tem `exposure_level`) |
+| `AuditEvent.id` `integer` vs `BIGINT` | ABERTO | `$defs/AuditEvent/properties/id` (`integer`) em `schema/mbras.schema.json`; coluna `audit_log.id` (`BIGINT`) em `db/schema.sql` |
+| `ExposureRule.id` opcional vs PK NOT NULL | ABERTO | `$defs/ExposureRule` em `schema/mbras.schema.json` (`required` só tem `exposure_level`) |
 | `format: "uri"` em `["string","null"]` | ENCERRADO S/ MUDANÇA | No JSON Schema 2020-12, `format` só se aplica a instâncias string; `null` passa por definição. Não há perda de validação |
-| Defaults só em DDL/Zod | PARCIAL | `geography_type` e outros 9 campos passaram a required sem default (`3d8d01a`); `dedupe_review_state` tem default `'unreviewed'` no DDL (`db/schema.sql:246`) sem anotação no schema (`:337`) |
-| `Property.building_id` × `Unit.building_id` | PARCIAL | Invariante `PIBRAS-INV-002` em `scripts/check_domain_invariants.py:76`, aplicado só às fixtures; não há constraint no DDL |
-| `Geography` órfã | PARCIAL | `owner`/`party` → `geography` (`db/schema.sql:320`, `:480`); `building`/`unit` → `neighborhood` (`:195`, `:252`) |
-| `AuditEvent.change_type` `TEXT` no DDL | RESOLVIDO | Enum `audit_change_type NOT NULL` (`db/schema.sql:23`, `:1114`; `d36f7e2`); migração B1 |
-| WGS84 sem `CHECK` em `building`/`unit` | PARCIAL | `owner`/`party` com `CHECK` (`db/schema.sql:326`, `:486`); `building`/`unit` sem (`:201`, `:258`) |
-| `Document.owner_id` → `owner` | ABERTO | `db/schema.sql:685`; `schema/mbras.schema.json:603` |
+| Defaults só em DDL/Zod | PARCIAL | `geography_type` e outros 9 campos passaram a required sem default (`3d8d01a`); `unit.dedupe_review_state` tem default `'unreviewed'` no DDL, sem anotação em `$defs/Unit/properties/dedupe_review_state` no schema |
+| `Property.building_id` × `Unit.building_id` | PARCIAL | Invariante `PIBRAS-INV-002` em `scripts/check_domain_invariants.py`, aplicado só às fixtures; não há constraint no DDL |
+| `Geography` órfã | PARCIAL | `owner`/`party` → `geography`; `building`/`unit` → `neighborhood` (chaves estrangeiras em `db/schema.sql`) |
+| `AuditEvent.change_type` `TEXT` no DDL | RESOLVIDO | Enum `audit_change_type` e coluna `audit_log.change_type ... NOT NULL` em `db/schema.sql` (`d36f7e2`); migração B1 |
+| WGS84 sem `CHECK` em `building`/`unit` | PARCIAL | Tabelas `owner` e `party` têm `CHECK` de coordenadas em `db/schema.sql`; `building` e `unit` não |
+| `Document.owner_id` → `owner` | ABERTO | Tabela `document`, coluna `owner_id`, em `db/schema.sql`; `$defs/Document/properties/owner_id` no schema |
 | `Owner` × `Party` sem descontinuação | ABERTO | Compatibilidade mantida (`docs/VERSIONING.md`); sem data definida |
 
 ### Revisão do draft v0.2
@@ -171,12 +175,12 @@ Legenda:
 | `PolicyDecisionResult`/`applied_rule_ids` | ABERTO | Nenhuma ocorrência em `schema/`, `types/`, `db/` ou `openapi.yaml` |
 | `audit_sensitive_reads` sem mecanismo | ABERTO | O campo existe e é exercido em fixtures/testes; não há mecanismo em `src/policy/evaluator.ts` |
 | Survivorship só em prosa | RESOLVIDO | `tests/golden/pending-change.owner-pii-protected.json`, `unit.dedupe-review-band.json`; `src/survivorship/` |
-| `ExposurePolicyRule` sem `priority` | RESOLVIDO | `schema/mbras.schema.json:643` |
-| `$id` não neutro | RESOLVIDO | `schema/mbras.schema.json:3` (`https://pibras.ibvi.ai/...`) |
-| `version` do schema ainda `0.1.0` | ABERTO | `schema/mbras.schema.json:6` |
-| Expansão de `x-pii` | PARCIAL | 4 campos com `x-pii: true` para os 13 itens de v0.2 §7.1 |
-| `external_ids` `{source, external_id}` no doc fundador sem marca de superado | ABERTO | `docs/PIBRAS-STANDARD-v0.1.md:332` |
-| `_brl` do fundador sem aviso no próprio texto | ABERTO | `docs/PIBRAS-STANDARD-v0.1.md:274`, `:352` |
+| `ExposurePolicyRule` sem `priority` | RESOLVIDO | `$defs/ExposurePolicyRule/properties/priority` em `schema/mbras.schema.json` |
+| `$id` não neutro | RESOLVIDO | `$id` raiz de `schema/mbras.schema.json` (`https://pibras.ibvi.ai/...`). O host é do patrocinador: neutralidade de processo, não de infraestrutura (`GOVERNANCE.md`) |
+| `version` do schema ainda `0.1.0` | RESOLVIDO | O campo `version` raiz de `schema/mbras.schema.json` é `0.2.0`, e `DEEP-VER` de `scripts/check_deep_contract_parity.py` exige a mesma versão em schema, Zod, DDL e OpenAPI. A linha de `5411f62` ("ABERTO") estava defasada |
+| Expansão de `x-pii` | PARCIAL | 14 anotações `x-pii: true`, que cobrem 6 dos 13 itens de v0.2 §7.1. Contagem verificável: `grep -c '"x-pii": true' schema/mbras.schema.json`. Itens sem anotação: nome do proprietário, número da unidade, matrícula e documentos; ver §7.1 do padrão |
+| `external_ids` `{source, external_id}` no doc fundador sem marca de superado | ABERTO | Seção de `external_ids` em `docs/PIBRAS-STANDARD-v0.1.md` |
+| `_brl` do fundador sem aviso no próprio texto | ABERTO | Seções de `Money`/`_brl` em `docs/PIBRAS-STANDARD-v0.1.md` |
 | Estado "Aceito" sem transição no `RFC_PROCESS.md` | RESOLVIDO | `RFC_PROCESS.md` §Critérios de aceitação |
 | "RFC aprovada" sem hyperlink | RESOLVIDO | `docs/VERSIONING.md` (link para PIBRAS-RFC-001) |
 

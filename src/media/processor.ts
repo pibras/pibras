@@ -27,7 +27,15 @@ export interface ProcessingJob {
   created_at: string;
   started_at: string | null;
   completed_at: string | null;
+  /**
+   * Job cuja saída é a entrada deste (ex.: watermark sobre a variante
+   * redimensionada). Só pode iniciar depois que a dependência concluir.
+   */
+  depends_on_job_id?: string | null | undefined;
 }
+
+/** Tempo máximo padrão em "processing" antes de o job ser considerado travado. */
+export const DEFAULT_PROCESSING_TIMEOUT_SECONDS = 15 * 60;
 
 export interface ProcessingParams {
   /** Target width for resize operations. */
@@ -130,9 +138,24 @@ function stableParams(params: ProcessingParams): string {
   return JSON.stringify(entries);
 }
 
-/** Chave de idempotência do job: sha256(asset | tipo | parâmetros). */
-export function buildProcessingJobKey(mediaAssetId: string, jobType: ProcessingJobType, params: ProcessingParams): string {
-  return createHash("sha256").update(`${mediaAssetId}|${jobType}|${stableParams(params)}`).digest("hex");
+/**
+ * Chave de idempotência do job: sha256(asset | tipo | parâmetros), mais a
+ * chave da dependência quando o job consome a saída de outro.
+ */
+export function buildProcessingJobKey(
+  mediaAssetId: string,
+  jobType: ProcessingJobType,
+  params: ProcessingParams,
+  dependsOnKey?: string | undefined,
+): string {
+  const base = `${mediaAssetId}|${jobType}|${stableParams(params)}`;
+  return createHash("sha256").update(dependsOnKey ? `${base}|after:${dependsOnKey}` : base).digest("hex");
+}
+
+function nowMs(now: Date | undefined): number {
+  const ms = (now ?? new Date()).getTime();
+  if (!Number.isFinite(ms)) throw new RangeError("now must be a valid Date");
+  return ms;
 }
 
 export class MediaProcessor {
@@ -149,6 +172,11 @@ export class MediaProcessor {
     storage_key: string;
     include_phash?: boolean;
     public_channels?: boolean;
+    /**
+     * Canal cujo watermark é aplicado sobre a variante gallery redimensionada
+     * (job encadeado por depends_on_job_id). Canais sem perfil não geram job.
+     */
+    watermark_channel?: keyof typeof WATERMARK_PROFILES | undefined;
   }): ProcessingJob[] {
     const now = new Date().toISOString();
     const base = { media_asset_id: params.media_asset_id, storage_key: params.storage_key, created_at: now };
@@ -214,6 +242,18 @@ export class MediaProcessor {
     // 5. Extração de metadados (EXIF, GPS, câmera) — uso interno apenas.
     jobs.push(MediaProcessor.createJob({ ...base, job_type: "extract_metadata", params: {} }));
 
+    // 6. Watermark encadeado à variante gallery (nunca sobre o original).
+    const gallery = jobs.find((job) => job.job_type === "resize" && job.params.target_width === MEDIA_VARIANTS.gallery.width);
+    if (params.watermark_channel !== undefined && gallery) {
+      const watermark = MediaProcessor.createWatermarkJob({
+        media_asset_id: params.media_asset_id,
+        storage_key: params.storage_key,
+        channel: params.watermark_channel,
+        depends_on: gallery,
+      });
+      if (watermark) jobs.push(watermark);
+    }
+
     return jobs;
   }
 
@@ -234,15 +274,22 @@ export class MediaProcessor {
   }
 
   /**
-   * Cria o pipeline de watermark para uma imagem em um canal específico.
+   * Cria o job de watermark para uma imagem em um canal específico. Com
+   * `depends_on` (ex.: o resize gallery), o job fica encadeado: só inicia
+   * depois da dependência e usa a saída dela como entrada (resolveInputKey).
    */
   public static createWatermarkJob(params: {
     media_asset_id: string;
     storage_key: string;
     channel: keyof typeof WATERMARK_PROFILES;
+    depends_on?: ProcessingJob | undefined;
   }): ProcessingJob | null {
     const profile = WATERMARK_PROFILES[params.channel];
     if (!profile) return null; // Canal sem watermark (uso interno)
+    const dependency = params.depends_on;
+    if (dependency && dependency.media_asset_id !== params.media_asset_id) {
+      throw new ProcessingJobStateError(`Job ${dependency.id} belongs to another media asset`);
+    }
 
     return MediaProcessor.createJob({
       media_asset_id: params.media_asset_id,
@@ -254,18 +301,76 @@ export class MediaProcessor {
         watermark_opacity: profile.opacity,
         strip_metadata: true,
       },
+      depends_on: dependency,
     });
   }
 
   /**
-   * Reivindica um job pendente para execução: status "processing" e started_at.
-   * Lança ProcessingJobStateError se o job não estiver pendente.
+   * Indica se o job pode iniciar: pendente e, se encadeado, com a dependência
+   * concluída na lista `jobs`.
    */
-  public static markProcessing(job: ProcessingJob): ProcessingJob {
+  public static isRunnable(job: ProcessingJob, jobs: readonly ProcessingJob[]): boolean {
+    if (job.status !== "pending") return false;
+    if (!job.depends_on_job_id) return true;
+    return jobs.some((other) => other.id === job.depends_on_job_id && other.status === "completed");
+  }
+
+  /**
+   * Chave de entrada efetiva: a saída da dependência concluída, ou o
+   * storage_key original para jobs sem dependência. null se a dependência
+   * ainda não concluiu (ou falhou).
+   */
+  public static resolveInputKey(job: ProcessingJob, jobs: readonly ProcessingJob[]): string | null {
+    if (!job.depends_on_job_id) return job.storage_key;
+    const dependency = jobs.find((other) => other.id === job.depends_on_job_id);
+    return dependency?.status === "completed" ? (dependency.result?.output_storage_key ?? null) : null;
+  }
+
+  /**
+   * Reivindica um job pendente para execução: status "processing" e started_at.
+   * Lança ProcessingJobStateError se o job não estiver pendente ou, quando
+   * `options.jobs` é informado, se a dependência ainda não concluiu.
+   */
+  public static markProcessing(
+    job: ProcessingJob,
+    options?: { now?: Date | undefined; jobs?: readonly ProcessingJob[] | undefined },
+  ): ProcessingJob {
     if (job.status !== "pending") {
       throw new ProcessingJobStateError(`Job ${job.id} cannot start from status '${job.status}'`);
     }
-    return { ...job, status: "processing", started_at: new Date().toISOString() };
+    if (options?.jobs && !MediaProcessor.isRunnable(job, options.jobs)) {
+      throw new ProcessingJobStateError(`Job ${job.id} depends on ${job.depends_on_job_id}, which has not completed`);
+    }
+    return { ...job, status: "processing", started_at: new Date(nowMs(options?.now)).toISOString() };
+  }
+
+  /**
+   * Job em "processing" há mais que o timeout (padrão 15 min): o worker caiu
+   * ou travou. started_at ausente ou inválido também conta como travado.
+   */
+  public static isJobStale(
+    job: ProcessingJob,
+    options?: { now?: Date | undefined; timeout_seconds?: number | undefined },
+  ): boolean {
+    if (job.status !== "processing") return false;
+    const timeout = options?.timeout_seconds;
+    const timeoutSeconds = timeout !== undefined && Number.isFinite(timeout) && timeout > 0 ? timeout : DEFAULT_PROCESSING_TIMEOUT_SECONDS;
+    const started = job.started_at ? Date.parse(job.started_at) : NaN;
+    if (!Number.isFinite(started)) return true;
+    return nowMs(options?.now) - started > timeoutSeconds * 1000;
+  }
+
+  /**
+   * Libera um job travado: conta a tentativa e volta a "pending" (ou
+   * "failed" se esgotou). Jobs não travados são devolvidos inalterados.
+   */
+  public static releaseStaleJob(
+    job: ProcessingJob,
+    options?: { now?: Date | undefined; timeout_seconds?: number | undefined },
+  ): ProcessingJob {
+    if (!MediaProcessor.isJobStale(job, options)) return job;
+    const failed = MediaProcessor.recordFailure(job, "processing timeout: worker did not report completion");
+    return failed.status === "pending" ? { ...failed, started_at: null } : failed;
   }
 
   /**
@@ -313,11 +418,13 @@ export class MediaProcessor {
     job_type: ProcessingJobType;
     params: ProcessingParams;
     created_at?: string;
+    depends_on?: ProcessingJob | undefined;
   }): ProcessingJob {
     const now = params.created_at ?? new Date().toISOString();
     return {
       id: randomUUID(),
-      idempotency_key: buildProcessingJobKey(params.media_asset_id, params.job_type, params.params),
+      idempotency_key: buildProcessingJobKey(params.media_asset_id, params.job_type, params.params, params.depends_on?.idempotency_key),
+      depends_on_job_id: params.depends_on?.id ?? null,
       media_asset_id: params.media_asset_id,
       storage_key: params.storage_key,
       job_type: params.job_type,

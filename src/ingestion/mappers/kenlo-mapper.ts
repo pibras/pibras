@@ -22,6 +22,7 @@ import {
 } from "../../dedupe/normalizer.ts";
 import {
   parseBRLToCentavos,
+  parsePriceField,
   parseAreaM2,
   parseInteger,
   parseNonNegativeInteger,
@@ -29,7 +30,7 @@ import {
   classifyTransactionType,
   classifyPropertyStatus,
 } from "./generic-csv-mapper.ts";
-import { RawReceiver } from "../raw-receiver.ts";
+import { RawReceiver, deriveEntityId } from "../raw-receiver.ts";
 
 export interface KenloRawPayload {
   codigo?: string | number | null | undefined;
@@ -118,19 +119,29 @@ export class KenloMapper {
    * Campos são lidos com coerção segura: tipos inesperados viram null em vez
    * de lançar TypeError e derrubar o lote.
    */
-  public static map(raw: KenloRawPayload, options?: { batch_id?: string; tenant_id?: string }): KenloMappedResult {
+  public static map(
+    raw: KenloRawPayload,
+    options?: {
+      batch_id?: string;
+      tenant_id?: string;
+      /** IDs de ingestão e de entidade derivados de (fonte, código, digest): replays geram os mesmos IDs. */
+      deterministic_ids?: boolean | undefined;
+    },
+  ): KenloMappedResult {
     const payload = asRecord(raw);
     const rawCode = toOptionalText(payload["codigo"]);
+    const deterministic = options?.deterministic_ids === true;
     const receipt = RawReceiver.receive({
       source_system: "kenlo",
       source_record_id: rawCode ?? undefined,
       payload,
       sync_batch_id: options?.batch_id,
+      deterministic_id: deterministic,
     });
 
     const now = new Date().toISOString();
-    const unitId = randomUUID();
-    const propertyId = randomUUID();
+    const unitId = deterministic ? deriveEntityId(receipt, "unit") : randomUUID();
+    const propertyId = deterministic ? deriveEntityId(receipt, "property") : randomUUID();
     const warnings: string[] = [];
 
     const end = asRecord(payload["endereco"]);
@@ -167,11 +178,15 @@ export class KenloMapper {
     const bathrooms = parseNonNegativeInteger(payload["banheiros"]);
     const parking = parseNonNegativeInteger(payload["vagas"]);
 
-    const askingPrice = parseBRLToCentavos(payload["precoVenda"]);
-    const rentPrice = parseBRLToCentavos(payload["precoLocacao"]);
+    // Preço de venda/locação exige > 0; condomínio e IPTU aceitam zero.
+    const asking = parsePriceField(payload["precoVenda"], "asking_price");
+    const rent = parsePriceField(payload["precoLocacao"], "rent_price");
+    const askingPrice = asking.money;
+    const rentPrice = rent.money;
     const condoFee = parseBRLToCentavos(payload["valorCondominio"]);
     const iptuAnnual = parseBRLToCentavos(payload["valorIptu"]);
-    if (payload["precoVenda"] != null && askingPrice === undefined) warnings.push("asking_price_unparseable");
+    if (asking.warning) warnings.push(asking.warning);
+    if (rent.warning) warnings.push(rent.warning);
 
     const propType = classifyPropertyType(payload["tipo"]);
     if (!propType.recognized) warnings.push("property_type_unrecognized");
@@ -272,7 +287,7 @@ export class KenloMapper {
       audit,
     };
 
-    const mediaAssets = KenloMapper.mapPhotos(payload["fotos"], { propertyId, unitId, receipt, audit });
+    const mediaAssets = KenloMapper.mapPhotos(payload["fotos"], { propertyId, unitId, receipt, audit, deterministic });
 
     return {
       unit,
@@ -290,7 +305,13 @@ export class KenloMapper {
    */
   private static mapPhotos(
     rawPhotos: unknown,
-    ctx: { propertyId: string; unitId: string; receipt: ReturnType<typeof RawReceiver.receive>; audit: AuditStamp },
+    ctx: {
+      propertyId: string;
+      unitId: string;
+      receipt: ReturnType<typeof RawReceiver.receive>;
+      audit: AuditStamp;
+      deterministic: boolean;
+    },
   ): MediaAsset[] {
     if (!Array.isArray(rawPhotos)) return [];
     const photos = rawPhotos
@@ -305,7 +326,7 @@ export class KenloMapper {
       const order = photo["ordem"];
       const isCover = idx === coverIndex;
       return {
-        id: randomUUID(),
+        id: ctx.deterministic ? deriveEntityId(ctx.receipt, `media:${idx}`) : randomUUID(),
         scope: "property",
         property_id: ctx.propertyId,
         unit_id: ctx.unitId,

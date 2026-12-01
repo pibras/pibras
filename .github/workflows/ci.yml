@@ -19,6 +19,9 @@ jobs:
     name: Conformance runner
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      # Every `uv run` / `uv sync` resolves strictly from uv.lock (R5-05).
+      UV_FROZEN: "1"
 
     steps:
       - name: Check out repository
@@ -45,6 +48,12 @@ jobs:
     name: Contracts and reference DDL
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      # Every `uv run` / `uv sync` resolves strictly from uv.lock (R5-05).
+      # UV_FROZEN does not stop a PEP 723 script from building an ephemeral
+      # environment out of its inline header, so scripts are always started
+      # as `uv run python scripts/<name>.py` (the locked project interpreter).
+      UV_FROZEN: "1"
 
     services:
       postgres:
@@ -79,9 +88,11 @@ jobs:
           cache: npm
 
       # --frozen installs from uv.lock but does not notice a lock that is stale
-      # relative to pyproject.toml; --check does.
+      # relative to pyproject.toml; --check does. On uv 0.9.7 UV_FROZEN maps to
+      # `uv lock --check-exists`, which conflicts with --check, so it is unset
+      # for this single command.
       - name: Check uv.lock is up to date
-        run: uv lock --check
+        run: env -u UV_FROZEN uv lock --check
 
       - name: Install locked dependencies
         run: |
@@ -90,7 +101,7 @@ jobs:
 
       - name: Verify immutable plan against governance/plan-lock.json
         run: |
-          uv run --frozen python - <<'PY'
+          uv run python - <<'PY'
           import hashlib
           import json
           import pathlib
@@ -112,27 +123,45 @@ jobs:
 
       - name: Validate canonical contracts
         run: |
-          uv run --frozen python scripts/validate_conformance.py
-          uv run scripts/validate_openapi.py
+          uv run python scripts/validate_conformance.py
+          uv run python scripts/validate_openapi.py
           uv run openapi-spec-validator openapi.yaml
-          uv run scripts/check_contract_parity.py
-          uv run scripts/check_domain_invariants.py --entities tests/contracts/aligned/entities
+          uv run python scripts/check_contract_parity.py
+          uv run python scripts/check_domain_invariants.py --entities tests/contracts/aligned/entities
 
       - name: Invariant checker fails closed on a missing entity directory
         run: |
-          if uv run scripts/check_domain_invariants.py --entities "$RUNNER_TEMP/no-such-entities" --format text; then
+          if uv run python scripts/check_domain_invariants.py --entities "$RUNNER_TEMP/no-such-entities" --format text; then
             echo "::error::check_domain_invariants.py returned green for a missing entity directory"
             exit 1
           fi
 
       - name: Deep contract parity
-        run: uv run scripts/check_deep_contract_parity.py
+        run: uv run python scripts/check_deep_contract_parity.py
 
       - name: Validate governance gates
         run: |
-          uv run scripts/check_identity.py
-          uv run --frozen python scripts/validate_release_policy.py governance/release-policy.yaml
+          uv run python scripts/check_identity.py
+          uv run python scripts/validate_release_policy.py governance/release-policy.yaml
           bash scripts/qa/task-3.sh --report "$RUNNER_TEMP/task-3-manifest.json"
+
+      # QA evidence used to be written to $RUNNER_TEMP and discarded (R5-04).
+      - name: Upload task-3 QA manifest
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: task-3-manifest
+          path: ${{ runner.temp }}/task-3-manifest.json
+          if-no-files-found: error
+          retention-days: 30
+
+      # The published surface is dist/ (package.json exports); typecheck alone
+      # never proves it builds or packs (R5-06).
+      - name: Build, pack (dry run) and smoke-test adoption
+        run: |
+          npm run build
+          npm pack --dry-run --json
+          node scripts/smoke_adoption.mjs
 
       - name: Lint QA shell scripts
         run: uv run shellcheck scripts/qa/*.sh
@@ -152,3 +181,8 @@ jobs:
         run: >-
           psql -h 127.0.0.1 -U postgres -d pibras
           -v ON_ERROR_STOP=1 -f tests/postgres/property_public.sql
+
+      - name: Run governance behavioral test on PostgreSQL 16
+        run: >-
+          psql -h 127.0.0.1 -U postgres -d pibras
+          -v ON_ERROR_STOP=1 -f tests/postgres/governance.sql

@@ -44,11 +44,141 @@ v0.2) são independentes do campo `version` de `package.json` e `pyproject.toml`
   - `docs/REPOSITORY.md`, `docs/REVIEW-FOLLOWUP.md` e
     `docs/rfcs/accepted-001-v0.2-reconciliation.md`: estado real e notas de
     verificação.
+- Remediação M1-M6 da implementação de referência e do CI (`5ca1228`). **As
+  mudanças de comportamento que afetam consumidores estão em "Mudanças de
+  comportamento" mais abaixo.**
+  - Avaliador de política (`src/policy/evaluator.ts`): `conditions` avaliadas
+    em modo fail-closed, regras filtradas por campo, resolução por faixa de
+    prioridade com desempate `deny > needs_approval > mask > allow`, ids das
+    regras aplicadas, piso de campos sensíveis em canais externos e portão de
+    aprovação (testes `E3-01`, `E3-02`, `E3-03`).
+  - API de referência (`src/api/server.ts`): autenticação por bytes UTF-8 sem
+    lançar exceção, falha fechada sem token configurado, limite de corpo de
+    1 MiB com `413`, `400` para corpo vazio ou malformado e `500` sem vazamento
+    de detalhe (testes `E3-04`, `E3-10`, `E3-11`).
+  - Deduplicação (`src/dedupe/`): unidades com números distintos no mesmo
+    endereço nunca se fundem automaticamente, correspondência heurística sem
+    confirmação de unidade para em `needs_review`, empates próximos forçam
+    revisão, chaves-placeholder e hashes não informativos são recusados e a
+    matrícula só casa dentro do mesmo cartório (testes `E4-01`, `E4-02`,
+    `E4-04`, `E4-05`, `E4-19`).
+  - Survivorship (`src/survivorship/`): edições manuais são autoritativas, nulos
+    de fontes mais fracas não apagam valores, e status, moeda e valores
+    inválidos de CRM são rejeitados antes da arbitragem (testes `E4-13`,
+    `E4-14`, `E4-15`).
+  - Ingestão: fila de falhas (DLQ) com estados terminais protegidos e
+    recuperação de leases expirados, `next_poll_at` respeitado e circuit
+    breaker com recuperação half-open (testes `E4-11`, `E4-12`).
+  - Mídia: o uploader preserva o escopo do prédio, rejeita travessia de
+    caminho e usa host neutro configurável (`https://media.pibras.invalid`); o
+    processador remove EXIF em canais públicos (testes `E4-20`, `E4-21`).
+  - `package.json`: `exports`, `main`/`types`, `files`, `publishConfig` com
+    provenance, `build`/`prepack` e `tsconfig.build.json`. O pacote continua
+    `private: true`.
+  - CI (`.github/workflows/ci.yml`), no job `contracts`: `uv lock --check`,
+    verificação do hash do plano contra `governance/plan-lock.json`,
+    `scripts/check_deep_contract_parity.py`, `scripts/qa/task-3.sh`,
+    `shellcheck scripts/qa/*.sh` e `tests/postgres/property_public.sql`
+    aplicado a um PostgreSQL 16 limpo. A verificação de SHA-256 de
+    `LICENSE-CODE`/`LICENSE-DOCS` roda por `validate_release_policy.py`.
+  - `docs/PIBRAS-STANDARD-v0.2.md` §7.1/§14.2.1 e `docs/REVIEW-FOLLOWUP.md`: a
+    contagem de `x-pii` é 14 anotações, verificável por
+    `grep -c '"x-pii": true' schema/mbras.schema.json`, e as referências por
+    número de linha foram trocadas por nomes (`$defs/...`).
+  - `README.md`, `docs/profiles/high-end-brokerage-implementation-matrix.md`,
+    `mappings/kenlo-to-pibras.md`, `mappings/zap-vrsync-to-pibras.md`,
+    `mappings/portal-feed-notes.md`, `docs/REPOSITORY.md`,
+    `licenses/APPLICABILITY.md` e `docs/rfcs/accepted-001-v0.2-reconciliation.md`
+    sincronizados com `5ca1228`: alertas obsoletos removidos (`import-csv`,
+    avaliador, `VERSIONING.md`, symlink, `validate`), crosswalks reduzidos às
+    lacunas reais (K3, K8, K9, Z5, Z6, Z8), tabela de controles do CI
+    reescrita, erratas N7 e N9 fechadas e registro retroativo de metadados da
+    RFC-001 (N10).
+  - `CONTRIBUTING.md`: a seção "Verificação canônica" espelha todos os passos
+    do CI.
+  - `licenses/APPLICABILITY.md`: `NOTICE` incluído na regra 3,
+    `tsconfig.build.json` na regra 10 e `CODE_OF_CONDUCT.md` na regra 15.
+    Registro de ratificação da revisão de 2026-12-01.
+
+### Mudanças de comportamento
+
+Estas mudanças alteram a **saída** dos mappers e do gerador de feed. Quem
+consome esses resultados deve revisá-las. Nenhuma delas altera o contrato do
+JSON Schema, do DDL ou da OpenAPI.
+
+- **Tipo de imóvel desconhecido** vira `other`, com o aviso
+  `property_type_unrecognized` em `audit.data_quality.warnings`. Antes virava
+  `apartment` em silêncio. Vale para o CSV genérico, a Kenlo e o ZAP.
+- **Cidade e UF ausentes** passam a ser `null`. Antes recebiam `"São Paulo"` e
+  `"SP"`. A UF vem de uma tabela fechada (`São Paulo` -> `SP`, valor
+  desconhecido -> `null` com o aviso `state_unrecognized`). Antes era truncada
+  (`"São Paulo"` -> `"SÃ"`).
+- **ZAP:** `Property.published` é sempre `false`. Antes era `true`. O status
+  passa a ser lido do feed.
+- **Kenlo:** `Property.published` só é `true` quando o status é informado e
+  reconhecido como disponível. Há **uma única capa** por imóvel, e
+  `media_rights` deixa de ser atribuído (antes `"licensed"`).
+- **Status** informado e desconhecido vira `draft`, com o aviso
+  `status_unrecognized`.
+- **Preço pt-BR** sem centavos (`R$ 1.500.000`) é lido como `150000000`
+  centavos. Antes o ponto era tratado como decimal. Valores ambíguos, negativos
+  ou fora do inteiro seguro viram `undefined`, nunca `NaN`.
+- **Feed de portal:** `<Price>` preserva os centavos
+  (`125050` -> `1250.50`). Antes era emitido em reais inteiros, com
+  `toFixed(0)`. Um parser de feed que espere apenas inteiros precisa ser
+  revisado.
+- **`import-csv`:** o delimitador (`,` ou `;`) é detectado, aspas e quebras de
+  linha embutidas são respeitadas, e linhas corrompidas vão para a fila de
+  falhas com `CORRUPT_PAYLOAD`. Antes a linha era dividida por vírgula.
 
 ### Added
 
 - `MAINTAINERS.md`, `CONTRIBUTING.md` (verificação canônica e DCO 1.1),
   `SECURITY.md` e este `CHANGELOG.md`.
+- `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1), `NOTICE` (atribuição
+  Apache-2.0 e CC BY 4.0), `.github/CODEOWNERS` e
+  `.github/PULL_REQUEST_TEMPLATE.md` (checklist de `CONTRIBUTING.md` e DCO).
+  O handle de `CODEOWNERS` não está verificado (ver o comentário no arquivo).
+- `tests/contracts/test_governance_docs.py`, executado por `uv run pytest`:
+  rastreabilidade RFC-001 -> guia de migração, cobertura de licença de todo
+  arquivo rastreado e presença dos arquivos comunitários obrigatórios.
+- `SECURITY.md`: processo alternativo de contato quando o reporte privado do
+  GitHub estiver indisponível.
+- CLI de referência (`src/cli/pibras-cli.ts`): comando `validate` (`Property`
+  e `Unit`), comando `generate-feed`, parser CSV RFC 4180 com delimitador
+  detectado, BOM e fallback Windows-1252 (testes `E4-23`, `E6-09`).
+- Serviço de privacidade (`src/privacy/dsar-service.ts`): prazo LGPD de 15 dias
+  para DSAR, plano de propagação por parceiro, anonimização, cumprimento de
+  exclusão com prova, avaliação de retenção com `legal_hold`, revisão de
+  decisão automatizada e auditoria de leitura sensível (testes `E3-06`).
+- `scripts/check_deep_contract_parity.py`: paridade estrutural JSON Schema x Zod
+  x DDL x OpenAPI (`DEEP-VER`, `DEEP-ENUM`, `DEEP-MNY`, `DEEP-ENT`, `DEEP-TS`,
+  `DEEP-SQL`, `DEEP-PII`).
+- Exemplos neutros em `examples/` (imóvel interno, listing mascarado, projeção
+  pública, política de exposição e lote CSV) e fixtures golden negativas:
+  vazamento de preço mascarado, feed com endereço ou preço vazado,
+  deduplicação abaixo do limiar, escrita direta de fonte menos confiável,
+  condição de política desconhecida e DSAR com status inválido.
+- Testes TypeScript de endurecimento (`tests/types/runtime-hardening.test.ts`,
+  `security-and-privacy-hardening.test.ts`,
+  `policy-and-mapper-regressions.test.ts`).
+- Superfície OpenAPI ampliada (`openapi.yaml`) e validador ampliado
+  (`scripts/validate_openapi.py`).
+
+### Fixed
+
+- Scanner XML do conector ZAP em tempo linear, com CDATA e entidades
+  decodificados uma vez, em vez de expressões regulares; XML hostil não trava
+  o importador (teste `E4-10`).
+- Parser de área do CSV preserva dígitos que colidem com o sufixo de unidade e
+  se mantém linear com espaços adversariais (testes de regressão em
+  `policy-and-mapper-regressions.test.ts`).
+- Fotos do ZAP só vêm de blocos de mídia, só `http(s)`, e itens de vídeo ou
+  tour são ignorados. URLs `javascript:` da Kenlo são descartadas.
+- Comparação do token da API por bytes UTF-8, sem exceção para tokens
+  multibyte de mesmo comprimento UTF-16 (testes `E3-11`).
+- Crosswalks e README que descreviam como defeitos o que o código já corrige
+  (ver "Changed").
 
 ## [v0.2] - 2026-08-21
 

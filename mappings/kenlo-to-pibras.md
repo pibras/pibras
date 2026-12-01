@@ -14,7 +14,7 @@ importar dados exportados da Kenlo.
 | Destino | `Unit`, `Property`, `MediaAsset[]` + recibo bruto (`RawReceiver`) |
 | `source_system` | `kenlo` -> `trust_tier` **4** (`external_primary`) |
 | Estado inicial | `audit.record_state = "draft"`, `version = 1`, `created_by = "kenlo_connector"` |
-| Verificado em | 2026-12-01, executando o mapper sobre o commit base `5411f62` |
+| Verificado em | 2026-12-01, contra o commit `5ca1228` (remediação M1-M6), **lendo** `kenlo-mapper.ts`, `generic-csv-mapper.ts` e os testes `E4-06`, `E4-07`, `E4-21` de `tests/types/runtime-hardening.test.ts`. A versão anterior deste texto descrevia o commit `5411f62`. Os exemplos numéricos da seção de lacunas não foram reexecutados nesta revisão |
 | Licença deste texto | CC BY 4.0 (`licenses/APPLICABILITY.md`) |
 
 > **Nomes de campo de origem.** Os nomes abaixo (`codigo`, `precoVenda`,
@@ -35,15 +35,20 @@ importar dados exportados da Kenlo.
 
 ## Classificação comercial
 
-| Origem | Destino PIBRAS | Regra (substring, minúsculas) |
+Os três vocabulários vêm de `classifyPropertyType`, `classifyTransactionType` e
+`classifyPropertyStatus` (`src/ingestion/mappers/generic-csv-mapper.ts`),
+compartilhados com os mappers CSV e ZAP. A comparação é feita **após
+normalização** (sem acento, minúsculas), por frase inteira.
+
+| Origem | Destino PIBRAS | Regra |
 |---|---|---|
-| `tipo` | `Unit.property_type` | `cobertura`->`penthouse`; `casa em condominio`/`casa de condominio`->`house_condo`; `casa`->`house`; `studio`; `loft`; `flat`; `terreno`/`lote`->`land`; `fazenda`/`sitio`/`chacara`->`farm`; `sala`/`conjunto`->`commercial_room`; `predio`/`edificio`->`whole_building`; `galpao`/`deposito`->`warehouse`; demais/ausente -> `apartment`. |
-| `finalidade` | `Property.transaction_type` | `loca`+`venda`->`sale_rent`; `loca` ou `aluguel`->`rent`; `temporada`->`season_rent`; demais/ausente -> `sale`. |
-| `status` | `Property.property_status` | `inativo`/`desativado`->`suspended`; `vendido`->`sold`; `alugado`/`locado`->`rented`; `reservado`->`reserved`; `proposta`->`under_offer`; `rascunho`->`draft`; demais/ausente -> `available`. |
-| `status` | `Property.published` | `true` somente se o status mapeado for `available`. |
-| — | `Property.availability` | Sempre `"available"`. |
-| `exclusivo` | `Property.exclusive` | `Boolean(exclusivo)`; `exclusivity_until = null`. |
-| `titulo` | `Property.headline` | Ausente -> `"<tipo ou Imóvel> em <bairro ou cidade>"`. |
+| `tipo` | `Unit.property_type` | Sinônimos por tipo, com e sem acento: `cobertura`/`penthouse`; `casa em condominio`, `casa de condominio` e variantes -> `house_condo`; `casa`/`sobrado` -> `house`; `flat`; `studio`/`kitnet` -> `studio`; `loft`; `terreno`/`lote` -> `land`; `fazenda`/`sitio`/`chacara` -> `farm`; `galpao`/`deposito` -> `warehouse`; `hotel`/`pousada` -> `hotel`; `predio comercial` -> `commercial_building`; `predio`/`edificio` -> `whole_building`; `sala`/`conjunto`/`loja`/`escritorio` -> `commercial_room`; `apartamento`/`duplex` -> `apartment`. **Ausente ou desconhecido -> `other`**, com o aviso `property_type_unrecognized`. |
+| `finalidade` | `Property.transaction_type` | `temporada` -> `season_rent`; venda **e** locação -> `sale_rent`; locação/aluguel/`rent` -> `rent`; venda -> `sale`. Ausente ou desconhecido -> `sale`, **sem** aviso. |
+| `status` | `Property.property_status` | `inativo`/`desativado`/`suspenso` -> `suspended`; `vendido` -> `sold`; `alugado`/`locado` -> `rented`; `reservado` -> `reserved`; `proposta`/`negociacao` -> `under_offer`; `rascunho` -> `draft`; `arquivado` -> `archived`; `ativo`/`disponivel` -> `available`. Ausente -> `available`. Presente e desconhecido -> `draft`, com o aviso `status_unrecognized`. |
+| `status` | `Property.published` | `true` somente se o status foi **informado e reconhecido** como `available`. Status ausente ou desconhecido não publica. |
+| — | `Property.availability` | Sempre `"available"` (lacuna K3). |
+| `exclusivo` | `Property.exclusive` | `true` somente quando `exclusivo === true`; `exclusivity_until = null`. |
+| `titulo` | `Property.headline` | Ausente -> `"<tipo ou Imóvel> em <bairro, cidade ou 'local não informado'>"`. |
 | `descricao` | `Property.summary` | Ausente -> `null`. |
 
 ## Valores monetários (`Money`, centavos, BRL)
@@ -69,8 +74,8 @@ A moeda é sempre `BRL`.
 | `caracteristicas[]` | `Unit.features[]` | Cópia direta. |
 | `endereco.logradouro` / `numero` / `complemento` | `Address.street` / `number` / `complement` | Número convertido para texto. |
 | `endereco.bairro` | `Address.neighborhood_raw` | `neighborhood_id = null` (resolução geográfica fica para etapa posterior). |
-| `endereco.cidade` | `Address.city` | **Ausente -> `"São Paulo"`**. |
-| `endereco.estado` | `Address.state` | `toUpperCase().slice(0, 2)`; **ausente -> `"SP"`**. |
+| `endereco.cidade` | `Address.city` | Texto; **ausente -> `null`** (sem default). |
+| `endereco.estado` / `endereco.uf` | `Address.state` | `normalizeUF`: tabela fechada de UFs, aceita a sigla ou o nome por extenso (`"Rio de Janeiro"` -> `RJ`). **Ausente -> `null`**; valor presente e não reconhecido -> `null` com o aviso `state_unrecognized`. Nunca trunca nem inventa UF. |
 | `endereco.cep` | `Address.postal_code` | Somente dígitos. |
 | `endereco.latitude` / `longitude` | `Address.latitude` / `longitude` | `Number(...)`; inválido ou `0` -> `null`. |
 | — | `Address.country`, `Address.formatted` | `"BR"`; texto composto para exibição interna. |
@@ -81,24 +86,36 @@ A moeda é sempre `BRL`.
 
 | Origem | Destino PIBRAS | Transformação |
 |---|---|---|
-| `fotos[].url` | `MediaAsset.url` | Somente URLs iniciadas por `http`; `media_type = "photo"`, `scope = "property"`. |
-| `fotos[].principal` / posição | `media_role`, `is_cover` | `cover` se `principal` **ou** se for o primeiro item; demais `gallery`. |
-| `fotos[].ordem` / `descricao` | `order_index` / `caption` | `ordem` ausente -> posição no array. |
-| — | `media_rights`, `visibility` | `"licensed"`, `"public"` (sem avaliação de política no conector). |
+| `fotos[].url` | `MediaAsset.url` | Somente URLs `http(s)` válidas (`javascript:` e similares são descartadas); `media_type = "photo"`, `scope = "property"`. |
+| `fotos[].principal` / posição | `media_role`, `is_cover` | **Uma única capa**: a primeira foto com `principal: true`; sem nenhuma, a primeira foto. Demais `gallery`. |
+| `fotos[].ordem` / `descricao` | `order_index` / `caption` | `ordem` inteira segura; ausente -> posição no array. |
+| — | `media_rights` | **Não atribuído** (indefinido): o feed não comprova a licença das imagens. |
+| — | `visibility` | `"public"` (sem avaliação de política no conector). |
 
-## Lacunas conhecidas (verificadas executando o mapper)
+## Lacunas restantes
 
-| # | Lacuna | Exemplo observado | Mitigação recomendada |
+Estas são as lacunas que **continuam verdadeiras** em `5ca1228`:
+
+| # | Lacuna | Exemplo | Mitigação recomendada |
 |---|---|---|---|
-| K1 | Tipos acentuados não casam (sem normalização Unicode). | `Casa em Condomínio`->`house`; `Sítio`, `Chácara`, `Galpão`, `Prédio`->`apartment`. | Normalizar acentos antes do mapper ou revisar `property_type` na fila `pending_change`. |
-| K2 | Temporada só é reconhecida isolada. | `Locação por temporada`->`rent`; `Temporada`->`season_rent`. | Revisão manual de anúncios de temporada. |
 | K3 | `availability` não acompanha o status. | `status: "Vendido"` -> `property_status: "sold"`, `availability: "available"`. | Derivar `availability` na revisão. |
-| K4 | Estado por extenso é truncado. | `estado: "São Paulo"` -> `"SÃ"`. | Enviar UF com duas letras. |
-| K5 | Cidade/UF ausentes recebem default silencioso. | sem `cidade`/`estado` -> `"São Paulo"`/`"SP"`. | Rejeitar ou revisar registros sem cidade/UF. |
-| K6 | Preço pt-BR sem centavos é lido como decimal. | `"R$ 4.250.000"` -> `425` centavos (R$ 4,25). | Enviar número puro (`4250000`) ou com centavos (`"4.250.000,00"`). |
-| K7 | Duas capas possíveis. | 1ª foto sem `principal` + outra com `principal: true` -> ambas `is_cover: true`. | Marcar `principal` sempre na primeira foto ou corrigir na revisão. |
-| K8 | `tenant_id` aceito na opção, mas ignorado. | — | Atribuir tenant na persistência. |
+| K8 | `tenant_id` é aceito na opção de `KenloMapper.map`, mas nunca é lido. | — | Atribuir tenant na persistência. |
 | K9 | Campos extras do payload não são mapeados. | qualquer chave fora de `KenloRawPayload` | Ficam preservados apenas no recibo bruto (`raw_payload_ref`). |
+
+## Lacunas corrigidas (registro)
+
+Estas lacunas constavam na versão deste texto para `5411f62` e foram
+corrigidas na remediação M1-M6 (`5ca1228`). Cada correção tem teste em
+`tests/types/runtime-hardening.test.ts`.
+
+| # | Lacuna anterior | Comportamento atual | Teste |
+|---|---|---|---|
+| K1 | Tipos acentuados não casavam. | `Casa em Condomínio` -> `house_condo`; `Sítio`, `Chácara` -> `farm`; `Galpão` -> `warehouse`; `Prédio` -> `whole_building`. Tipo desconhecido (`Iate`) -> `other`, não `apartment`. | `E4-06` |
+| K2 | Temporada só era reconhecida isolada. | `Aluguel por temporada` -> `season_rent`; `Venda/Locação` -> `sale_rent`. | `E4-06` |
+| K4 | Estado por extenso era truncado (`"SÃ"`). | Tabela fechada de UFs: `São Paulo` -> `SP`, `Rio de Janeiro` -> `RJ`; `XX` -> `null` com aviso. | `E4-07` |
+| K5 | Cidade e UF ausentes recebiam `"São Paulo"`/`"SP"`. | Ausentes -> `null`. | `E4-07` |
+| K6 | Preço pt-BR sem centavos era lido como decimal (`425` centavos). | `parseBRLToCentavos` trata o ponto como separador de milhar: `R$ 1.500.000` -> `150000000` centavos (caso do teste). Valores ambíguos (`1500.000`), negativos ou que estouram o inteiro seguro devolvem `undefined`, nunca `NaN`. | `E4-03` |
+| K7 | Duas capas possíveis. | Exatamente uma capa; `media_rights` não é mais atribuído. | `E4-21` |
 
 Os registros entram como `draft`, com `trust_tier` 4. Pelo princípio de
 survivorship do padrão, fonte menos confiável não sobrescreve dado mais

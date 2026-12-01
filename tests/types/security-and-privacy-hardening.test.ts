@@ -16,19 +16,27 @@ import {
   authorize,
   createPibrasApiServer,
   ExposurePolicyEvaluator,
+  FeedDispatcher,
   GenericCSVMapper,
   HttpError,
   MAX_JSON_BODY_BYTES,
   parseJsonBody,
+  PortalXMLGenerator,
+  syncToTwentyCRM,
+  TwentyCRMPolicyError,
+  TwentyCRMSync,
   UnitMatcher,
 } from "../../src/index.ts";
 import {
   anonymizePartyRecord,
+  computeSubjectRef,
   computeSubjectRefHash,
   createDataSubjectRequest,
   createSensitiveReadAuditEvent,
   evaluateAutomatedDecisionReview,
   evaluateRetention,
+  executeAccessExport,
+  executePortabilityExport,
   fulfillDeletionRequest,
   markIdentityVerified,
   planDsarPropagation,
@@ -657,4 +665,263 @@ test("E3-06: createSensitiveReadAuditEvent audits reads without copying the valu
     () => createSensitiveReadAuditEvent({ policy: { audit_sensitive_reads: true }, entity_type: "owner", entity_id: PARTY_ID, field: "tax_id", actor: "" }),
     PrivacyValidationError,
   );
+});
+
+/* ------------------------------------------------------------------ *
+ * R3-01 — price_display / address_display do Listing e coordenada pública
+ * ------------------------------------------------------------------ */
+
+const portal = { action: "publish" as const, channel_type: "portal" as const, caller_role: "portal_feed" };
+
+test("R3-01: listing price_display and address_display drive the projection even at public level", () => {
+  const { property, unit } = leakyListing();
+  const project = (listing: Parameters<typeof ExposurePolicyEvaluator.projectForChannel>[0]["listing"]) =>
+    ExposurePolicyEvaluator.projectForChannel({ property, unit, policy: policy(), listing, context: portal });
+
+  const onRequest = project({ price_display: "on_request", address_display: "full" });
+  assert.equal(onRequest?.property.asking_price, undefined);
+  assert.equal(onRequest?.evaluation.decision, "mask");
+  assert.equal(onRequest?.evaluation.reason_code, "listing_display_mask");
+  assert.ok(onRequest?.evaluation.masked_fields.includes("rent_price"));
+  assert.equal(onRequest?.unit?.address?.number, "100");
+  assert.equal(onRequest?.unit?.address?.latitude, -23.583456, "explicit full keeps the exact coordinate");
+  assert.equal(project({ price_display: "hidden" })?.property.asking_price, undefined);
+
+  const approximate = project({ price_display: "visible", address_display: "approximate" });
+  const near = approximate?.unit?.address;
+  assert.deepEqual(approximate?.property.asking_price, { amount: 4_000_000_000, currency: "BRL" });
+  assert.equal(near?.street, "Rua Seridó");
+  for (const key of ["number", "complement", "postal_code"] as const) assert.equal(near?.[key], null, key);
+  assert.deepEqual([near?.latitude, near?.longitude], [-23.58, -46.68]);
+  assert.ok(!near?.formatted?.includes("100") && !near?.formatted?.includes("01449"), `formatted leaks: ${near?.formatted}`);
+  assert.ok(!("unit_number" in (approximate?.unit ?? {})), "unit number identifies the exact address");
+
+  const hidden = project({ address_display: "hidden" });
+  for (const key of ["street", "number", "neighborhood_raw", "neighborhood_id", "latitude", "longitude", "city", "formatted"] as const) {
+    assert.equal(hidden?.unit?.address?.[key], null, `hidden address keeps ${key}`);
+  }
+  assert.deepEqual(hidden?.display, { price_display: "visible", address_display: "hidden" });
+  const stricter = project({ exposure_level: "restricted" });
+  assert.equal(stricter?.unit?.address?.number, null, "listing exposure_level only hardens the policy");
+});
+
+test("R3-01: public exposure never emits exact coordinates by default; the internal CRM still does", () => {
+  const { property, unit } = leakyListing();
+  const site = ExposurePolicyEvaluator.projectForChannel({ property, unit, policy: policy(), context: portal });
+  assert.deepEqual([site?.unit?.address?.latitude, site?.unit?.address?.longitude], [-23.58, -46.68]);
+  assert.equal(site?.unit?.address?.geo_precision, "approximate");
+  const crm = ExposurePolicyEvaluator.projectForChannel({ property, unit, policy: policy(), context: { ...portal, channel_type: "crm" } });
+  assert.equal(crm?.unit?.address?.latitude, -23.583456);
+});
+
+test("R3-01/R4-04/R4-14: feed XML derives display from the listing, omits zero prices and keeps zero counts", () => {
+  const { property, unit } = leakyListing();
+  const masked = [{ property, unit, policy: policy(), listing: { price_display: "on_request" as const, address_display: "hidden" as const } }];
+  const pibras = PortalXMLGenerator.generatePibrasXml(masked);
+  assert.ok(pibras.includes("<PriceDisplay>on_request</PriceDisplay>") && pibras.includes("<AddressDisplay>hidden</AddressDisplay>"));
+  for (const leak of ["<Price>", "<Neighborhood>", "<City>"]) assert.ok(!pibras.includes(leak), `pibras emits ${leak}`);
+  const zap = PortalXMLGenerator.generateZapXml(masked);
+  for (const leak of ["<PrecoVenda>", "<Logradouro>", "<Numero>", "<Bairro>", "<Cidade>"]) assert.ok(!zap.includes(leak), `zap emits ${leak}`);
+
+  const free = [{ property: { ...property, asking_price: { amount: 0, currency: "BRL" as const } }, unit: { ...unit, bedrooms: 0, suites: 0, parking_spaces: 0 }, policy: policy() }];
+  const zero = PortalXMLGenerator.generatePibrasXml(free);
+  assert.ok(!zero.includes("<Price>") && zero.includes("<PriceDisplay>on_request</PriceDisplay>"), "price 0 is not a price");
+  const zapZero = PortalXMLGenerator.generateZapXml(free);
+  for (const count of ["<QtdDormitorios>0</QtdDormitorios>", "<QtdSuites>0</QtdSuites>", "<QtdVagas>0</QtdVagas>"]) assert.ok(zapZero.includes(count), count);
+
+  const denyAll = PortalXMLGenerator.generatePibrasXmlReport(free, "portal", "portal_feed", { allowed_fields: [] });
+  assert.ok(denyAll.emitted_fields.every((field) => ["id", "code", "transaction_type"].includes(field)), denyAll.emitted_fields.join());
+  assert.ok(!denyAll.xml.includes("<Title>"), "explicit empty allowlist denies every non-structural field");
+});
+
+test("R3-01: the TS generator reproduces tests/golden/portal-feed.valid.xml from a masked listing", () => {
+  const mapped = GenericCSVMapper.mapRow({ rua: "Rua Joaquim Floriano", numero: "820", bairro: "Itaim Bibi", cidade: "São Paulo", valor: 9000000, titulo: "Cobertura duplex no Itaim" });
+  const item = { property: { ...mapped.property, code: "MB18495" }, unit: mapped.unit, policy: policy(), listing: { price_display: "on_request" as const, address_display: "approximate" as const } };
+  const xml = PortalXMLGenerator.generatePibrasXml([item], "portal", "portal_feed", { namespace: "mbras", allowed_fields: ["headline", "asking_price", "address.neighborhood_raw"] });
+  const golden = readFileSync(new URL("../golden/portal-feed.valid.xml", import.meta.url), "utf8").trim();
+  assert.equal(xml, golden);
+});
+
+/* ------------------------------------------------------------------ *
+ * R3-09 — allowlist externa interseccionada com o conjunto público
+ * ------------------------------------------------------------------ */
+
+test("R3-09: an allow rule cannot leak external_ids, exclusivity_until or last_price_change_at externally", () => {
+  const { property } = leakyListing();
+  const enriched = { ...property, external_ids: [{ namespace: "kenlo", key: "codigo", value: "KENLO-42" }], exclusivity_until: "2027-01-01", last_price_change_at: TS } as Property;
+  const fields = ["headline", "external_ids", "exclusivity_until", "last_price_change_at"];
+  const leaky = policy({ rules: [{ priority: 0, effect: "allow", actions: ["publish"], fields, roles: [], conditions: {}, reason_code: null }] });
+  const external = ExposurePolicyEvaluator.projectForChannel({ property: enriched, policy: leaky, context: portal });
+  assert.deepEqual(Object.keys(external?.property ?? {}).sort(), ["headline", "id"]);
+  const internal = ExposurePolicyEvaluator.projectForChannel({ property: enriched, policy: leaky, context: { ...portal, channel_type: "crm" } });
+  assert.ok(internal?.property.external_ids, "the internal CRM profile keeps the explicitly allowed field");
+});
+
+/* ------------------------------------------------------------------ *
+ * R3-07 / R3-10 — mídia em rascunho, host reservado e ledger do dispatcher
+ * ------------------------------------------------------------------ */
+
+test("R3-07: draft media and reserved hosts never leave the hub", () => {
+  const { property } = leakyListing();
+  const assets = [
+    media({ id: "d1000000-0000-4000-8000-000000000001" }),
+    media({ id: "d1000000-0000-4000-8000-000000000002", audit: { ...audit, record_state: "draft" } }),
+    media({ id: "d1000000-0000-4000-8000-000000000003", url: "https://media.pibras.invalid/x.jpg" }),
+    media({ id: "d1000000-0000-4000-8000-000000000004", url: "https://localhost/x.jpg" }),
+  ];
+  const external = ExposurePolicyEvaluator.projectForChannel({ property, media_assets: assets, policy: policy(), context: portal });
+  assert.deepEqual(external?.media_assets.map((m) => m.id), ["d1000000-0000-4000-8000-000000000001"]);
+  const internal = ExposurePolicyEvaluator.projectForChannel({ property, media_assets: assets, policy: policy(), context: { ...portal, channel_type: "crm" } });
+  assert.equal(internal?.media_assets.length, 3, "only the draft is withheld internally");
+});
+
+const GOVERNANCE = {
+  tenant_id: TENANT, partner_relationship_id: PARTNER_A, processing_purpose_id: PARTY_ID, legal_basis_assessment_id: PARTNER_B,
+  field_allowlist_id: PARTNER_C, field_allowlist_version: 2, allowed_fields: ["headline", "asking_price", "address", "media_assets"],
+};
+
+test("R3-10: the dispatcher keeps the caller correlation_id and records unconfirmed delivery as authorized", () => {
+  const { property, unit } = leakyListing();
+  const dispatch = (extra: Record<string, unknown>) =>
+    FeedDispatcher.dispatch({ ...GOVERNANCE, channel_type: "portal", items: [{ property, unit, policy: policy() }], ...extra });
+  const first = dispatch({ correlation_id: "batch-42", delivery_confirmed: false });
+  assert.equal(first.sharing_event.status, "authorized");
+  assert.equal(first.sharing_event.correlation_id, "batch-42");
+  assert.equal(dispatch({ correlation_id: "batch-42" }).sharing_event.correlation_id, "batch-42", "retries reuse the idempotency key");
+  assert.equal(dispatch({}).sharing_event.status, "delivered");
+  assert.throws(() => dispatch({ correlation_id: " " }), TypeError);
+});
+
+/* ------------------------------------------------------------------ *
+ * R3-02 — sync do Twenty CRM governado por política + SharingEvent
+ * ------------------------------------------------------------------ */
+
+test("R3-02: syncToTwentyCRM masks address, CEP and unlicensed photos and records a SharingEvent", () => {
+  const { property, unit } = leakyListing();
+  const assets = [
+    media({ id: "d2000000-0000-4000-8000-000000000001" }),
+    media({ id: "d2000000-0000-4000-8000-000000000002", media_rights: "restricted" }),
+    media({ id: "d2000000-0000-4000-8000-000000000003", audit: { ...audit, record_state: "draft" } }),
+  ];
+  const send = [{ priority: 0, effect: "allow" as const, actions: ["send" as const], fields: [], roles: [], conditions: {}, reason_code: null }];
+  const restricted = policy({ exposure_level: "restricted", allowed_channels: ["crm"], rules: send });
+  const synced = syncToTwentyCRM({ property, unit, media_assets: assets, policy: restricted, governance: GOVERNANCE });
+  assert.ok(synced.payload);
+  assert.equal(synced.payload.street, "Rua Seridó");
+  for (const key of ["number", "complement", "postalCode", "status"]) assert.equal(synced.payload[key], undefined, `CRM receives ${key}`);
+  assert.equal(synced.payload.city, "São Paulo", "`address` in the allowlist covers the non-masked address fields");
+  assert.equal(synced.payload.askingPriceAmount, 4_000_000_000);
+  assert.deepEqual(synced.payload.photos?.map((photo) => photo.url), ["https://cdn.example.com/a.jpg"]);
+  const event = synced.sharing_event;
+  assert.equal(event.status, "delivered");
+  assert.equal(event.record_count, 1);
+  assert.equal(event.field_allowlist_version, 2);
+  assert.match(event.payload_digest, /^[0-9a-f]{64}$/);
+  assert.ok(event.shared_fields.includes("address.street") && !event.shared_fields.includes("address.number"));
+  assert.ok(!JSON.stringify(synced.payload).includes("KENLO-42") && !JSON.stringify(synced.payload).includes("01449"));
+
+  const confidential = policy({ exposure_level: "confidential", allowed_channels: ["crm"], rules: send });
+  const denied = syncToTwentyCRM({ property, unit, policy: confidential, governance: GOVERNANCE });
+  assert.equal(denied.payload, null);
+  assert.equal(denied.sharing_event.status, "blocked");
+  assert.equal(denied.sharing_event.failure_code, "POLICY_DENIED");
+  assert.equal(denied.evaluation?.reason_code, "approval_record_missing");
+  assert.throws(() => TwentyCRMSync.toTwentyCRM({ property, unit, policy: confidential }), TwentyCRMPolicyError);
+  assert.equal(TwentyCRMSync.toTwentyCRM({ property, unit, policy: restricted }).number, undefined);
+  assert.throws(() => syncToTwentyCRM({ property, unit, policy: restricted, governance: { ...GOVERNANCE, allowed_fields: [] } }), TypeError);
+});
+
+/* ------------------------------------------------------------------ *
+ * R3-03 — DSAR: chave normalizada, verificação, propagação e acesso
+ * ------------------------------------------------------------------ */
+
+const PEPPER = "pepper-for-tests-only-0123456789";
+
+test("R3-03: formatted and digit-only CPF/CNPJ hash to the same subject reference", () => {
+  assert.equal(computeSubjectRefHash(TENANT, SYNTHETIC_CPF, PEPPER), computeSubjectRefHash(TENANT, "11144477735", PEPPER));
+  assert.equal(computeSubjectRefHash(TENANT, "11.222.333/0001-81", PEPPER), computeSubjectRefHash(TENANT, "11222333000181", PEPPER));
+  assert.equal(computeSubjectRefHash(TENANT, " Titular@Example.COM ", PEPPER), computeSubjectRefHash(TENANT, SYNTHETIC_EMAIL, PEPPER));
+  const ref = computeSubjectRef(TENANT, SYNTHETIC_CPF, PEPPER, { pepper_id: "pepper-2026-12" });
+  assert.deepEqual({ pepper_id: ref.pepper_id, key_kind: ref.key_kind }, { pepper_id: "pepper-2026-12", key_kind: "cpf" });
+  assert.equal(ref.subject_ref_hash, computeSubjectRefHash(TENANT, "11144477735", PEPPER));
+});
+
+test("R3-03: verification is recorded and pending propagation blocks fulfilled", () => {
+  const code = (fn: () => unknown, expected: string) =>
+    assert.throws(fn, (error: unknown) => error instanceof PrivacyValidationError && error.code === expected);
+  const verified = markIdentityVerified(deletionRequest(), { verified_by: "dpo-7", verified_at: "2026-06-20T10:00:00Z" }, clock);
+  assert.equal(verified.status, "in_progress");
+  assert.match(verified.notes ?? "", /verified_by=dpo-7; verified_at=2026-06-20T10:00:00\.000Z/);
+  code(() => markIdentityVerified(deletionRequest(), { verified_by: "dpo-7", verified_at: "2026-08-01T00:00:00Z" }, clock), "verified_at_in_future");
+  code(() => markIdentityVerified(deletionRequest(), { verified_by: " " }, clock), "missing_field");
+
+  const subject = computeSubjectRefHash(TENANT, SYNTHETIC_CPF, PEPPER);
+  const plan = planDsarPropagation({ request: verified, subject_ref_hash: subject, sharing_events: [], partner_relationship_ids: [PARTNER_A, PARTNER_B] }, clock);
+  const partial = fulfillDeletionRequest({ request: verified, records: [party()], actor: "dpo", propagations: plan.propagations }, clock);
+  assert.equal(partial.outcome, "partially_fulfilled");
+  assert.equal(partial.request.status, "in_progress");
+  assert.equal(partial.request.fulfilled_at, null);
+  assert.deepEqual(partial.outstanding_propagation_ids.sort(), plan.propagations.map((p) => p.id).sort());
+  assert.equal(partial.anonymized_records[0]?.tax_id, null, "local anonymisation still runs");
+
+  const closed = plan.propagations.map((p, i) => ({ ...p, status: i === 0 ? "fulfilled" as const : "not_applicable" as const, fulfilled_at: NOW.toISOString() }));
+  const failed = closed.map((p, i) => (i === 0 ? { ...p, status: "failed" as const, failure_code: "PARTNER_TIMEOUT" } : p));
+  assert.equal(fulfillDeletionRequest({ request: partial.request, records: [party()], actor: "dpo", propagations: failed }, clock).outcome, "partially_fulfilled");
+  const done = fulfillDeletionRequest({ request: partial.request, records: [party()], actor: "dpo", propagations: closed }, clock);
+  assert.equal(done.outcome, "fulfilled");
+  assert.equal(done.request.status, "fulfilled");
+  const foreign = [{ ...closed[0]!, data_subject_request_id: PARTNER_C }];
+  code(() => fulfillDeletionRequest({ request: partial.request, records: [party()], actor: "dpo", propagations: foreign }, clock), "propagation_not_linked_to_request");
+});
+
+test("R3-03: access and portability exports carry only the subject's own data", () => {
+  const subject = computeSubjectRefHash(TENANT, SYNTHETIC_CPF, PEPPER);
+  const shared = (id: string, partner: string, ref: string): SubjectSharingEvent => ({
+    id, tenant_id: TENANT, partner_relationship_id: partner, processing_purpose_id: PARTY_ID, legal_basis_assessment_id: PARTY_ID,
+    field_allowlist_id: PARTY_ID, field_allowlist_version: 1, shared_fields: ["lead.id"], record_count: 1, payload_digest: "sha256:x",
+    status: "delivered", correlation_id: id, occurred_at: TS, failure_code: null, subject_ref_hash: ref,
+  });
+  const events = [shared("e1000000-0000-4000-8000-000000000001", PARTNER_A, subject), shared("e1000000-0000-4000-8000-000000000002", PARTNER_B, "other-subject")];
+  const record = { ...party(), notes: "irmão Pedro Terceiro também quer visitar" } as unknown as Party;
+  const verify = (request_type: "access" | "portability") =>
+    markIdentityVerified(createDataSubjectRequest({ tenant_id: TENANT, party_id: PARTY_ID, request_type, requested_at: TS }, clock));
+
+  const access = executeAccessExport({ request: verify("access"), records: [record], actor: "dpo", sharing_events: events, subject_ref_hash: subject }, clock);
+  assert.equal(access.request.status, "fulfilled");
+  assert.equal(access.records[0]?.["tax_id"], SYNTHETIC_CPF);
+  for (const key of ["notes", "provenance", "audit"]) assert.ok(!(key in (access.records[0] ?? {})), `export leaks ${key}`);
+  assert.deepEqual(access.sharing.map((s) => s.partner_relationship_id), [PARTNER_A]);
+  const serialized = JSON.stringify(access);
+  for (const thirdParty of ["Pedro Terceiro", "KENLO-42", "other-subject"]) assert.ok(!serialized.includes(thirdParty), thirdParty);
+  assert.equal(access.audit_events[0]?.change_type, "read");
+
+  const portability = executePortabilityExport({ request: verify("portability"), records: [record], actor: "dpo" }, clock);
+  assert.equal(portability.format, "pibras.dsar.portability.v1");
+  assert.deepEqual(portability.sharing, []);
+  assert.throws(() => executeAccessExport({ request: verify("portability"), records: [record], actor: "dpo" }, clock), PrivacyValidationError);
+  assert.throws(() => executeAccessExport({ request: verify("access"), records: [{ ...record, id: PARTNER_C }], actor: "dpo" }, clock), PrivacyValidationError);
+});
+
+/* ------------------------------------------------------------------ *
+ * R3-05 — auditoria de leitura sensível conectada ao avaliador
+ * ------------------------------------------------------------------ */
+
+test("R3-05: audited policies emit read events for authorized sensitive reads, never the values", () => {
+  const director = policy({ allowed_channels: ["crm"], rules: [{ priority: 0, effect: "allow", actions: ["read"], fields: [], roles: ["director"], conditions: {}, reason_code: null }] });
+  const read = (field: string, overrides: Partial<ExposurePolicy> = {}, caller_role = "director") =>
+    ExposurePolicyEvaluator.evaluate({ ...director, ...overrides }, { action: "read", channel_type: "crm", caller_role, field, entity_id: PARTY_ID, actor: "director-9" });
+
+  const events = read("owner.tax_id").audit_events ?? [];
+  assert.equal(events.length, 1);
+  assert.deepEqual([events[0]?.field, events[0]?.change_type, events[0]?.actor, events[0]?.entity_id], ["owner.tax_id", "read", "director-9", PARTY_ID]);
+  assert.equal(events[0]?.new_value, null);
+  assert.equal(read("headline").audit_events, undefined, "non-sensitive reads are not audited");
+  assert.equal(read("owner.tax_id", {}, "intern").audit_events, undefined, "denied reads are not audited as reads");
+  assert.equal(read("owner.tax_id", { audit_sensitive_reads: false }).audit_events, undefined);
+
+  const { property, unit } = leakyListing();
+  const projection = ExposurePolicyEvaluator.projectForChannel({ property, unit, policy: policy(), context: { action: "read", channel_type: "crm", caller_role: "broker" } });
+  const fields = (projection?.audit_events ?? []).map((event) => event.field);
+  for (const field of ["min_accepted_price", "owners", "internal_notes", "matricula", "address.number"]) assert.ok(fields.includes(field), field);
+  assert.ok(!JSON.stringify(projection?.audit_events).includes("aceita 10%"), "audit events never copy values");
 });

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Negative fixture: PriceDisplay=on_request but a price-named element carries a
+     bare number with no currency marker. Only a rule that treats any digit in a
+     price element as a leak (the JSON projection rule) rejects it. -->
+<Listings>
+  <Listing>
+    <ExternalId namespace="pibras" key="property_code">MB18495</ExternalId>
+    <TransactionType>sale</TransactionType>
+    <Title>Cobertura duplex no Itaim</Title>
+    <PriceDisplay>on_request</PriceDisplay>
+    <ListPrice>1500000</ListPrice>
+    <AddressDisplay>approximate</AddressDisplay>
+    <Neighborhood>Itaim Bibi</Neighborhood>
+  </Listing>
+</Listings>

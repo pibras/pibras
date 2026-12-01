@@ -1,0 +1,20 @@
+{
+  "id": "data-subject-request-missing-due-at",
+  "schema_ref": "#/$defs/DataSubjectRequest",
+  "expected_result": "invalid",
+  "expected_error": "schema $: 'due_at' is a required property",
+  "reason": "LGPD art. 19 sets a response deadline, so every DSAR must carry due_at. Every other field is valid, so the failure is isolated to the missing deadline.",
+  "payload": {
+    "id": "a1b2c3d4-0002-4a5b-8c6d-000000000002",
+    "tenant_id": "33333333-3333-4333-8333-333333333333",
+    "party_id": "55555555-5555-4555-8555-555555555555",
+    "request_type": "access",
+    "status": "received",
+    "requested_at": "2026-06-19T12:00:00Z",
+    "fulfilled_at": null,
+    "legal_basis": "legitimate_interest",
+    "processing_purpose": "portfolio_management",
+    "audit_log_ref": null,
+    "notes": "Solicitação sem prazo de resposta."
+  }
+}

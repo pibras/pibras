@@ -96,11 +96,15 @@ WILDCARD = "*"
 
 # Masking: when price is not visible, ANY digit or currency marker is a leak.
 AMOUNT_LEAK = re.compile(r"\d|R\$|US\$|\$|€|\b(?:BRL|USD|EUR)\b")
+# Single building_name contract (db/schema.sql property_public): the building
+# name reveals the exact address, so it is masked under approximate as well as
+# hidden. tests/postgres/property_public.sql asserts the same rule.
 ADDRESS_MASKED_WHEN_APPROXIMATE = (
     "address.street",
     "address.number",
     "address.complement",
     "address.postal_code",
+    "building_name",
 )
 LOCATION_MASKED_WHEN_HIDDEN = (
     *ADDRESS_MASKED_WHEN_APPROXIMATE,
@@ -113,13 +117,12 @@ LOCATION_MASKED_WHEN_HIDDEN = (
     "longitude",
     "latitude_approx",
     "longitude_approx",
-    "building_name",
 )
 
 # Portal feed masking.
 FEED_PRICE_DISPLAYS = frozenset({"visible", "on_request"})
 FEED_ADDRESS_DISPLAYS = frozenset({"full", "approximate", "hidden"})
-FEED_MASKED_WHEN_APPROXIMATE = ("Street", "Number", "Complement", "PostalCode")
+FEED_MASKED_WHEN_APPROXIMATE = ("Street", "Number", "Complement", "PostalCode", "BuildingName")
 FEED_MASKED_WHEN_HIDDEN = (
     *FEED_MASKED_WHEN_APPROXIMATE,
     "Address",
@@ -128,9 +131,12 @@ FEED_MASKED_WHEN_HIDDEN = (
     "State",
     "Latitude",
     "Longitude",
-    "BuildingName",
 )
+FEED_PRICE_ELEMENT = "Price"
 FEED_CURRENCY_AMOUNT = re.compile(r"(?:R\$|US\$|€|\b(?:BRL|USD|EUR)\b)\s*\d")
+
+# Every executor that runs on the corpus must also prove it can fail.
+EXECUTOR_NAMES = ("schema", "policy", "projection", "schema-org", "survivorship", "dedupe", "portal-feed")
 
 DOLLAR_QUOTE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 
@@ -583,6 +589,28 @@ def execute_dedupe(ctx: Context, path: Path, envelope: JsonObject | None) -> lis
 # ─── portal feed executor ─────────────────────────────────────────────────
 
 
+def feed_price_leaks(listing: ET.Element, external_id: str) -> list[str]:
+    """Same rule as the JSON projection: under a masked price, any price-named
+    element carrying a digit or currency marker leaks, and any other element
+    carrying a currency amount leaks."""
+    violations: list[str] = []
+    if listing.find(f".//{FEED_PRICE_ELEMENT}") is not None:
+        violations.append(f"portal-feed listing {external_id} exposes Price without PriceDisplay=visible")
+    for element in listing.iter():
+        text = element.text or ""
+        if element.tag in (FEED_PRICE_ELEMENT, "PriceDisplay"):
+            continue
+        if is_price_key(element.tag) and AMOUNT_LEAK.search(text):
+            violations.append(
+                f"portal-feed listing {external_id} exposes a price amount in <{element.tag}> without PriceDisplay=visible"
+            )
+        elif FEED_CURRENCY_AMOUNT.search(text):
+            violations.append(
+                f"portal-feed listing {external_id} exposes a monetary amount in <{element.tag}> without PriceDisplay=visible"
+            )
+    return violations
+
+
 def feed_listing_violations(listing: ET.Element) -> list[str]:
     external_id = (listing.findtext(".//ExternalId") or "<unknown>").strip()
     price_display = (listing.findtext("PriceDisplay") or "").strip()
@@ -594,13 +622,7 @@ def feed_listing_violations(listing: ET.Element) -> list[str]:
         violations.append(f"portal-feed listing {external_id} has missing/unknown AddressDisplay {address_display!r}")
 
     if price_display != "visible":
-        if listing.find(".//Price") is not None:
-            violations.append(f"portal-feed listing {external_id} exposes Price without PriceDisplay=visible")
-        violations.extend(
-            f"portal-feed listing {external_id} exposes a monetary amount in <{element.tag}> without PriceDisplay=visible"
-            for element in listing.iter()
-            if element.tag != "Price" and FEED_CURRENCY_AMOUNT.search(element.text or "")
-        )
+        violations.extend(feed_price_leaks(listing, external_id))
 
     if address_display == "full":
         masked: tuple[str, ...] = ()
@@ -718,42 +740,50 @@ def normalize_sql(sql: str) -> str:
     return " ".join(sql.split())
 
 
-def validate_public_projection_ddl() -> list[CheckFailure]:
+DDL_REQUIRED_TOKENS = {
+    "base property table": "FROM property p",
+    "base unit table": "JOIN unit u",
+    "base building table": "LEFT JOIN building b",
+    "explicit public exposure": "candidate.exposure_level = 'public'",
+    "hidden address suppression": "l.address_display = 'hidden'",
+    "approximate building_name suppression": (
+        "CASE WHEN l.address_display = 'hidden' OR l.address_display = 'approximate' "
+        "THEN NULL ELSE b.name END AS building_name"
+    ),
+    "latitude reduction": "round(COALESCE(u.addr_latitude, b.addr_latitude)::numeric, 2)",
+    "longitude reduction": "round(COALESCE(u.addr_longitude, b.addr_longitude)::numeric, 2)",
+    "unpublishable status filter": "p.property_status NOT IN ('draft', 'off_market', 'archived')",
+}
+DDL_FORBIDDEN_TOKENS = {
+    "materialized property_full source": "FROM property_full",
+    "exact latitude passthrough": "THEN pf.latitude",
+    "exact longitude passthrough": "THEN pf.longitude",
+}
+
+
+def validate_public_projection_ddl(ddl_path: Path | None = None) -> list[CheckFailure]:
     """Protect the static privacy boundary consumed by public exporters.
 
     Comments are stripped first so a token quoted in a comment cannot satisfy a
     required check; whitespace is normalized so reformatting does not matter.
+    ``ddl_path`` defaults to db/schema.sql; meta-tests pass a mutated copy.
     """
-    ddl = normalize_sql(strip_sql_comments(DDL_PATH.read_text(encoding="utf-8")))
+    path = DDL_PATH if ddl_path is None else ddl_path
+    ddl = normalize_sql(strip_sql_comments(path.read_text(encoding="utf-8")))
     marker = "CREATE VIEW property_public AS"
     end_marker = "COMMENT ON VIEW property_public"
     if marker not in ddl or end_marker not in ddl:
-        return [CheckFailure(DDL_PATH, "property_public view or comment is missing")]
+        return [CheckFailure(path, "property_public view or comment is missing")]
     body = ddl.split(marker, 1)[1].split(end_marker, 1)[0]
 
-    required = {
-        "base property table": "FROM property p",
-        "base unit table": "JOIN unit u",
-        "base building table": "LEFT JOIN building b",
-        "explicit public exposure": "candidate.exposure_level = 'public'",
-        "hidden address suppression": "l.address_display = 'hidden'",
-        "latitude reduction": "round(COALESCE(u.addr_latitude, b.addr_latitude)::numeric, 2)",
-        "longitude reduction": "round(COALESCE(u.addr_longitude, b.addr_longitude)::numeric, 2)",
-        "unpublishable status filter": "p.property_status NOT IN ('draft', 'off_market', 'archived')",
-    }
     failures = [
-        CheckFailure(DDL_PATH, f"property_public missing {name}")
-        for name, token in required.items()
+        CheckFailure(path, f"property_public missing {name}")
+        for name, token in DDL_REQUIRED_TOKENS.items()
         if normalize_sql(token) not in body
     ]
-    forbidden = {
-        "materialized property_full source": "FROM property_full",
-        "exact latitude passthrough": "THEN pf.latitude",
-        "exact longitude passthrough": "THEN pf.longitude",
-    }
     failures.extend(
-        CheckFailure(DDL_PATH, f"property_public contains forbidden {name}")
-        for name, token in forbidden.items()
+        CheckFailure(path, f"property_public contains forbidden {name}")
+        for name, token in DDL_FORBIDDEN_TOKENS.items()
         if normalize_sql(token) in body
     )
     return failures
@@ -859,10 +889,24 @@ def fixture_failures(case: Case, envelope: JsonObject | None) -> list[str]:
     return failures
 
 
+def executor_coverage_failures(active: set[str], with_invalid: set[str]) -> list[CheckFailure]:
+    """Each active executor needs a negative case, or it may silently accept everything."""
+    return [
+        CheckFailure(
+            CONFORMANCE_CASES_PATH,
+            f"executor {name!r} has no invalid case; every active executor must prove it can fail",
+        )
+        for name in EXECUTOR_NAMES
+        if name in active and name not in with_invalid
+    ]
+
+
 def validate_case_index(cases: list[Case]) -> list[CheckFailure]:
     referenced: set[Path] = set()
     seen_ids: set[str] = set()
     failures: list[CheckFailure] = []
+    active_executors: set[str] = set()
+    executors_with_invalid: set[str] = set()
 
     for case in cases:
         if case.case_id in seen_ids:
@@ -883,7 +927,12 @@ def validate_case_index(cases: list[Case]) -> list[CheckFailure]:
             failures.append(CheckFailure(case.fixture_path, f"unreadable fixture: {exc}"))
             continue
         failures.extend(CheckFailure(case.fixture_path, message) for message in fixture_failures(case, envelope))
+        names = {name for name, _ in select_executors(case, envelope)}
+        active_executors |= names
+        if case.expected_result == "invalid":
+            executors_with_invalid |= names
 
+    failures.extend(executor_coverage_failures(active_executors, executors_with_invalid))
     all_fixtures = {path for path in GOLDEN_DIR.iterdir() if path.name != CONFORMANCE_CASES_PATH.name}
     failures.extend(
         CheckFailure(orphan, "fixture is not referenced by conformance-cases.json")
@@ -910,50 +959,86 @@ def judge(case: Case, expected_error: str | None, violations: list[str]) -> list
     ]
 
 
-def run_case(ctx: Context, case: Case) -> list[CheckFailure]:
+@dataclass(frozen=True, slots=True)
+class RunReport:
+    failures: tuple[CheckFailure, ...]
+    cases_run: int
+    executor_runs: tuple[tuple[str, int], ...]
+
+    @property
+    def total_executor_runs(self) -> int:
+        return sum(count for _, count in self.executor_runs)
+
+
+def execute_case(ctx: Context, case: Case) -> tuple[list[CheckFailure], tuple[str, ...]]:
+    """Run one case; return its failures and the names of the executors that ran."""
     if not case.fixture_path.is_file():
-        return []  # reported by validate_case_index
+        return [], ()  # reported by validate_case_index
     try:
         envelope = load_envelope(case.fixture_path)
+        selected = select_executors(case, envelope)
         violations = [
             violation
-            for _, executor in select_executors(case, envelope)
+            for _, executor in selected
             for violation in executor(ctx, case.fixture_path, envelope)
         ]
         expected_error = resolve_expected_error(case, envelope)
     except FixtureShapeError as exc:
-        return [CheckFailure(case.fixture_path, f"malformed fixture: {exc}")]
+        return [CheckFailure(case.fixture_path, f"malformed fixture: {exc}")], ()
     except (OSError, json.JSONDecodeError):
-        return []  # reported by validate_case_index
-    return judge(case, expected_error, violations)
+        return [], ()  # reported by validate_case_index
+    return judge(case, expected_error, violations), tuple(name for name, _ in selected)
 
 
-def run() -> list[CheckFailure]:
+def run_case(ctx: Context, case: Case) -> list[CheckFailure]:
+    return execute_case(ctx, case)[0]
+
+
+def build_context() -> Context:
     schema = as_object(load_json(SCHEMA_PATH), str(relative(SCHEMA_PATH)))
     Draft202012Validator.check_schema(schema)
     # FORMAT_CHECKER makes format assertions (uuid, date-time, email, uri) actually
     # fail validation instead of being silently treated as annotations.
-    ctx = Context(schema, Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER))
+    return Context(schema, Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER))
 
+
+def run_report() -> RunReport:
+    ctx = build_context()
     try:
         cases = load_cases()
     except (OSError, json.JSONDecodeError, FixtureShapeError) as exc:
-        return [CheckFailure(CONFORMANCE_CASES_PATH, f"unreadable case index: {exc}")]
+        return RunReport((CheckFailure(CONFORMANCE_CASES_PATH, f"unreadable case index: {exc}"),), 0, ())
 
     failures = validate_case_index(cases)
     failures.extend(validate_public_projection_ddl())
+    runs: dict[str, int] = {}
     for case in cases:
-        failures.extend(run_case(ctx, case))
-    return failures
+        case_failures, executed = execute_case(ctx, case)
+        failures.extend(case_failures)
+        for name in executed:
+            runs[name] = runs.get(name, 0) + 1
+    return RunReport(tuple(failures), len(cases), tuple(sorted(runs.items())))
+
+
+def run() -> list[CheckFailure]:
+    return list(run_report().failures)
 
 
 def main() -> int:
-    failures = run()
-    if not failures:
+    report = run_report()
+    breakdown = ", ".join(f"{name}={count}" for name, count in report.executor_runs) or "none"
+    print(
+        f"conformance: {report.cases_run} cases, {report.total_executor_runs} executor runs "
+        f"across {len(report.executor_runs)} executors ({breakdown})"
+    )
+    if report.cases_run == 0 or report.total_executor_runs == 0:
+        print("FAIL: no conformance case or executor ran; an empty corpus proves nothing")
+        return 1
+    if not report.failures:
         print("PASS: conformance fixtures validated")
         return 0
 
-    for failure in failures:
+    for failure in report.failures:
         print(f"FAIL {relative(failure.path)}: {failure.message}")
     return 1
 

@@ -10,6 +10,7 @@ import type {
 import {
   ExposurePolicyEvaluator,
   type ApprovalRecord,
+  type ListingDisplayInput,
   type ProjectedPropertyPayload,
 } from "../policy/evaluator.ts";
 import { OPERATOR_BRAND } from "../media/processor.ts";
@@ -21,13 +22,16 @@ export interface FeedItemInput {
   media_assets?: MediaAsset[] | undefined;
   policy: ExposurePolicy;
   approval_record?: ApprovalRecord | null | undefined;
+  /** Exibição do Listing: `<PriceDisplay>`/`<AddressDisplay>` e a máscara derivam daqui. */
+  listing?: ListingDisplayInput | null | undefined;
 }
 
 export interface FeedGenerationOptions {
   /**
    * Allowlist de campos canônicos (ex.: "headline", "address.city"). Quando
    * informada, só esses campos são emitidos — além do identificador do
-   * anúncio e da finalidade, que são estruturais.
+   * anúncio e da finalidade, que são estruturais. `[]` explícito nega todos
+   * os campos não estruturais; ausente mantém o conjunto padrão do feed.
    */
   allowed_fields?: readonly string[] | undefined;
   /**
@@ -119,12 +123,18 @@ const ZAP_TRANSACTION_LABELS: Readonly<Record<TransactionType, string>> = {
   season_rent: "Temporada",
 };
 
-const PUBLIC_CHANNELS: ReadonlySet<ChannelType> = new Set<ChannelType>(["portal", "website", "paid_ad"]);
+const PUBLIC_CHANNELS: ReadonlySet<ChannelType> = new Set<ChannelType>(["portal", "website", "paid_ad", "landing_page"]);
 
-function fieldGate(allowed: readonly string[] | undefined): (field: string) => boolean {
-  if (!allowed || allowed.length === 0) return () => true;
+/** Ausente = conjunto padrão do feed; `[]` explícito = nenhum campo não estrutural. */
+function fieldGate(allowed: readonly string[] | null | undefined): (field: string) => boolean {
+  if (allowed === undefined || allowed === null) return () => true;
   const set = new Set(allowed);
   return (field) => set.has(field) || set.has(field.split(".")[0] ?? field);
+}
+
+/** Contagens podem ser 0 (ex.: studio sem suíte); só ausência omite o elemento. */
+function isCount(value: unknown): boolean {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
 function publicationBlockReason(property: Property, requirePublished: boolean): string | null {
@@ -169,9 +179,23 @@ class EmissionTracker {
   }
 }
 
+/** Preço ausente, mascarado, não-BRL ou `<= 0` não é emitido (vira `on_request`). */
 function priceOf(money: Money | undefined, masked: boolean): string | null {
   if (masked || !money || money.currency !== "BRL") return null;
+  if (typeof money.amount !== "number" || money.amount <= 0) return null;
   return formatCentavos(money.amount);
+}
+
+function priceMaskedIn(projection: ProjectedPropertyPayload): boolean {
+  return projection.evaluation.masked_fields.includes("asking_price") || projection.display?.price_display === "on_request";
+}
+
+/** `AddressDisplay` vem da projeção (Listing + política); `full` exige rua e número emitidos. */
+function addressDisplayOf(projection: ProjectedPropertyPayload): "full" | "approximate" | "hidden" {
+  const derived = projection.display?.address_display;
+  if (derived === "hidden" || derived === "approximate") return derived;
+  const address = projection.unit?.address;
+  return address?.street && address.number ? "full" : "approximate";
 }
 
 export class PortalXMLGenerator {
@@ -208,6 +232,7 @@ export class PortalXMLGenerator {
         policy: item.policy,
         context: { action: "publish", channel_type: channelType, caller_role: callerRole },
         approval_record: item.approval_record,
+        listing: item.listing,
       });
 
       // Se negado pela política/approval gate, ignora no feed
@@ -258,12 +283,12 @@ export class PortalXMLGenerator {
     for (const { projection, code, codeField } of projected) {
       const p = projection.property;
       const u = projection.unit;
-      const priceMasked = projection.evaluation.masked_fields.includes("asking_price");
+      const priceMasked = priceMaskedIn(projection);
       const salePrice = priceOf(p.asking_price, priceMasked);
       const rentPrice = priceOf(p.rent_price, priceMasked);
       const emitSale = track.take("asking_price", salePrice !== null);
       const emitRent = track.take("rent_price", rentPrice !== null);
-      const addressDisplay = u?.address?.street ? (u.address.number ? "full" : "approximate") : "approximate";
+      const addressDisplay = addressDisplayOf(projection);
 
       track.structural(codeField);
       track.structural("transaction_type");
@@ -286,7 +311,7 @@ export class PortalXMLGenerator {
       if (track.take("usable_area_m2", Boolean(u?.usable_area_m2))) {
         lines.push(`    <LivingArea>${escapeXml(u?.usable_area_m2)}</LivingArea>`);
       }
-      if (track.take("bedrooms", Boolean(u?.bedrooms))) {
+      if (track.take("bedrooms", isCount(u?.bedrooms))) {
         lines.push(`    <Bedrooms>${escapeXml(u?.bedrooms)}</Bedrooms>`);
       }
       if (track.take("media_assets", projection.media_assets.length > 0)) {
@@ -336,7 +361,7 @@ export class PortalXMLGenerator {
       const p = projection.property;
       const u = projection.unit;
       const transaction: TransactionType = p.transaction_type ?? "sale";
-      const priceMasked = projection.evaluation.masked_fields.includes("asking_price");
+      const priceMasked = priceMaskedIn(projection);
       const isSale = transaction === "sale" || transaction === "sale_rent";
       const isRent = transaction !== "sale";
       const salePrice = isSale ? priceOf(p.asking_price, priceMasked) : null;
@@ -354,9 +379,9 @@ export class PortalXMLGenerator {
       if (track.take("asking_price", salePrice !== null)) lines.push(`      <PrecoVenda>${escapeXml(salePrice)}</PrecoVenda>`);
       if (track.take("rent_price", rentPrice !== null)) lines.push(`      <PrecoLocacao>${escapeXml(rentPrice)}</PrecoLocacao>`);
       if (track.take("usable_area_m2", Boolean(u?.usable_area_m2))) lines.push(`      <AreaUtil>${escapeXml(u?.usable_area_m2)}</AreaUtil>`);
-      if (track.take("bedrooms", Boolean(u?.bedrooms))) lines.push(`      <QtdDormitorios>${escapeXml(u?.bedrooms)}</QtdDormitorios>`);
-      if (track.take("suites", Boolean(u?.suites))) lines.push(`      <QtdSuites>${escapeXml(u?.suites)}</QtdSuites>`);
-      if (track.take("parking_spaces", Boolean(u?.parking_spaces))) lines.push(`      <QtdVagas>${escapeXml(u?.parking_spaces)}</QtdVagas>`);
+      if (track.take("bedrooms", isCount(u?.bedrooms))) lines.push(`      <QtdDormitorios>${escapeXml(u?.bedrooms)}</QtdDormitorios>`);
+      if (track.take("suites", isCount(u?.suites))) lines.push(`      <QtdSuites>${escapeXml(u?.suites)}</QtdSuites>`);
+      if (track.take("parking_spaces", isCount(u?.parking_spaces))) lines.push(`      <QtdVagas>${escapeXml(u?.parking_spaces)}</QtdVagas>`);
 
       lines.push("      <Endereco>");
       const addr = u?.address;

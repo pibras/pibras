@@ -376,5 +376,23 @@
     "fixture_path": "tests/golden/exposure-policy.unknown-condition.invalid.json",
     "expected_result": "invalid",
     "applies_to": ["schema", "policy"]
+  },
+  {
+    "id": "portal-feed-leaked-numeric-price",
+    "title": "Portal feed rejects a bare numeric price element (no currency marker) under PriceDisplay=on_request",
+    "version": "0.2-draft",
+    "fixture_path": "tests/golden/portal-feed.leaked-numeric-price.invalid.xml",
+    "expected_result": "invalid",
+    "expected_error": "exposes a price amount in <ListPrice> without PriceDisplay=visible",
+    "validator": "portal-feed",
+    "applies_to": ["portal-feed"]
+  },
+  {
+    "id": "data-subject-request-missing-due-at",
+    "title": "DSAR without the mandatory response deadline due_at is rejected",
+    "version": "0.2-draft",
+    "fixture_path": "tests/golden/data-subject-request.missing-due-at.invalid.json",
+    "expected_result": "invalid",
+    "applies_to": ["schema", "types", "lgpd"]
   }
 ]

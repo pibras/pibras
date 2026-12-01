@@ -6,20 +6,38 @@ import type {
 import type { FeedItemInput, FeedSkippedItem } from "./portal-xml-generator.ts";
 import { PortalXMLGenerator } from "./portal-xml-generator.ts";
 
-export interface DispatchParams {
+/** Referências de governança LGPD exigidas por todo SharingEvent (DDL `sharing_event`). */
+export interface SharingGovernance {
   tenant_id: string;
   partner_relationship_id: string;
   processing_purpose_id: string;
   legal_basis_assessment_id: string;
   field_allowlist_id: string;
   field_allowlist_version: number;
-  /** Allowlist contratual: o gerador só emite estes campos (além dos estruturais). */
+  /** Allowlist contratual: só estes campos (além dos estruturais) saem do hub. */
   allowed_fields: string[];
+  /**
+   * Chave de idempotência do chamador (`UNIQUE(tenant_id, correlation_id)`): o
+   * reenvio do mesmo lote reaproveita o id e o ledger não duplica o evento.
+   * Ausente = id aleatório por chamada (sem idempotência entre tentativas).
+   */
+  correlation_id?: string | undefined;
+  /**
+   * `false` = payload apenas autorizado/produzido; o transporte confirma a
+   * entrega depois (status `authorized`). Ausente ou `true` = `delivered`,
+   * mantido por compatibilidade com chamadores que já entregam em linha.
+   */
+  delivery_confirmed?: boolean | undefined;
+}
+
+export interface DispatchParams extends SharingGovernance {
   channel_type: ChannelType;
   items: FeedItemInput[];
   caller_role?: string | undefined;
   /** Exige itens publicados e fora de rascunho (recomendado em canais públicos). */
   require_published?: boolean | undefined;
+  /** Formato do payload (padrão: `pibras`). */
+  format?: "pibras" | "zap" | undefined;
 }
 
 export interface DispatchResult {
@@ -35,16 +53,73 @@ export interface DispatchResult {
 /** failure_code registrado quando nenhum item pôde ser emitido. */
 export const DISPATCH_NO_PUBLISHABLE_ITEMS = "NO_PUBLISHABLE_ITEMS";
 
-function assertDispatchParams(params: DispatchParams): void {
-  if (!Array.isArray(params.allowed_fields) || params.allowed_fields.length === 0) {
-    throw new TypeError("FeedDispatcher: allowed_fields must be a non-empty array (SharingEvent requires at least one field)");
+const MAX_CORRELATION_ID_LENGTH = 256;
+
+/** Valida as referências de governança antes de qualquer payload ser produzido. */
+export function assertSharingGovernance(governance: SharingGovernance, owner: string): void {
+  const ids = [
+    "tenant_id", "partner_relationship_id", "processing_purpose_id", "legal_basis_assessment_id", "field_allowlist_id",
+  ] as const;
+  for (const key of ids) {
+    if (typeof governance[key] !== "string" || governance[key].trim() === "") {
+      throw new TypeError(`${owner}: ${key} must be a non-empty string`);
+    }
   }
-  if (params.allowed_fields.some((field) => typeof field !== "string" || field.trim().length === 0)) {
-    throw new TypeError("FeedDispatcher: allowed_fields must contain only non-empty strings");
+  if (!Number.isInteger(governance.field_allowlist_version) || governance.field_allowlist_version < 1) {
+    throw new TypeError(`${owner}: field_allowlist_version must be a positive integer`);
   }
-  if (!Array.isArray(params.items)) {
-    throw new TypeError("FeedDispatcher: items must be an array");
+  if (!Array.isArray(governance.allowed_fields) || governance.allowed_fields.length === 0) {
+    throw new TypeError(`${owner}: allowed_fields must be a non-empty array (SharingEvent requires at least one field)`);
   }
+  if (governance.allowed_fields.some((field) => typeof field !== "string" || field.trim().length === 0)) {
+    throw new TypeError(`${owner}: allowed_fields must contain only non-empty strings`);
+  }
+  const correlation = governance.correlation_id;
+  if (correlation !== undefined && (typeof correlation !== "string" || correlation.trim() === "" || correlation.length > MAX_CORRELATION_ID_LENGTH)) {
+    throw new TypeError(`${owner}: correlation_id must be a non-empty string up to ${MAX_CORRELATION_ID_LENGTH} characters`);
+  }
+  if (governance.delivery_confirmed !== undefined && typeof governance.delivery_confirmed !== "boolean") {
+    throw new TypeError(`${owner}: delivery_confirmed must be a boolean`);
+  }
+}
+
+export interface SharingEventInput {
+  governance: SharingGovernance;
+  /** Campos efetivamente emitidos; vazio com `record_count` 0 registra o escopo autorizado. */
+  emitted_fields: readonly string[];
+  record_count: number;
+  /** Payload serializado exatamente como sai do hub (o ledger guarda só o digest). */
+  payload: string;
+  /** failure_code quando nada foi emitido (padrão: NO_PUBLISHABLE_ITEMS). */
+  blocked_code?: string | undefined;
+  now?: Date | undefined;
+}
+
+/**
+ * Monta o SharingEvent do ledger a partir do que foi de fato emitido. Comum ao
+ * FeedDispatcher e ao sync do Twenty CRM, para que todo compartilhamento passe
+ * pelo mesmo registro auditável.
+ */
+export function buildSharingEvent(input: SharingEventInput): SharingEvent {
+  const { governance } = input;
+  const blocked = input.record_count === 0;
+  const status: SharingEvent["status"] = blocked ? "blocked" : governance.delivery_confirmed === false ? "authorized" : "delivered";
+  return {
+    id: randomUUID(),
+    tenant_id: governance.tenant_id,
+    partner_relationship_id: governance.partner_relationship_id,
+    processing_purpose_id: governance.processing_purpose_id,
+    legal_basis_assessment_id: governance.legal_basis_assessment_id,
+    field_allowlist_id: governance.field_allowlist_id,
+    field_allowlist_version: governance.field_allowlist_version,
+    shared_fields: blocked || input.emitted_fields.length === 0 ? [...governance.allowed_fields] : [...input.emitted_fields],
+    record_count: input.record_count,
+    payload_digest: createHash("sha256").update(input.payload).digest("hex"),
+    status,
+    correlation_id: governance.correlation_id ?? `dispatch-${randomUUID()}`,
+    occurred_at: (input.now ?? new Date()).toISOString(),
+    failure_code: blocked ? input.blocked_code ?? DISPATCH_NO_PUBLISHABLE_ITEMS : null,
+  };
 }
 
 export class FeedDispatcher {
@@ -55,43 +130,28 @@ export class FeedDispatcher {
    * - `record_count` conta apenas itens presentes no payload (negados ficam de fora);
    * - `shared_fields` lista os campos efetivamente emitidos, restritos à allowlist;
    * - sem nenhum item emitível, `status` é "blocked" com failure_code
-   *   NO_PUBLISHABLE_ITEMS (e `shared_fields` registra o escopo autorizado).
-   *
-   * "delivered" indica que o payload foi produzido para o canal; a entrega
-   * física e sua confirmação são responsabilidade do transporte.
+   *   NO_PUBLISHABLE_ITEMS (e `shared_fields` registra o escopo autorizado);
+   * - com `delivery_confirmed: false`, `status` é "authorized" e o transporte
+   *   registra a entrega depois.
    */
   public static dispatch(params: DispatchParams): DispatchResult {
-    assertDispatchParams(params);
+    assertSharingGovernance(params, "FeedDispatcher");
+    if (!Array.isArray(params.items)) {
+      throw new TypeError("FeedDispatcher: items must be an array");
+    }
     const callerRole = params.caller_role ?? `${params.channel_type}_feed`;
-    const report = PortalXMLGenerator.generatePibrasXmlReport(params.items, params.channel_type, callerRole, {
-      allowed_fields: params.allowed_fields,
-      require_published: params.require_published,
-    });
-
-    const now = new Date().toISOString();
-    const digest = createHash("sha256").update(report.xml).digest("hex");
-    const correlationId = `dispatch-${randomUUID()}`;
-    const blocked = report.emitted_count === 0;
-
-    const sharingEvent: SharingEvent = {
-      id: randomUUID(),
-      tenant_id: params.tenant_id,
-      partner_relationship_id: params.partner_relationship_id,
-      processing_purpose_id: params.processing_purpose_id,
-      legal_basis_assessment_id: params.legal_basis_assessment_id,
-      field_allowlist_id: params.field_allowlist_id,
-      field_allowlist_version: params.field_allowlist_version,
-      shared_fields: blocked ? [...params.allowed_fields] : report.emitted_fields,
-      record_count: report.emitted_count,
-      payload_digest: digest,
-      status: blocked ? "blocked" : "delivered",
-      correlation_id: correlationId,
-      occurred_at: now,
-      failure_code: blocked ? DISPATCH_NO_PUBLISHABLE_ITEMS : null,
-    };
+    const options = { allowed_fields: params.allowed_fields, require_published: params.require_published };
+    const report = params.format === "zap"
+      ? PortalXMLGenerator.generateZapXmlReport(params.items, params.channel_type, callerRole, options)
+      : PortalXMLGenerator.generatePibrasXmlReport(params.items, params.channel_type, callerRole, options);
 
     return {
-      sharing_event: sharingEvent,
+      sharing_event: buildSharingEvent({
+        governance: params,
+        emitted_fields: report.emitted_fields,
+        record_count: report.emitted_count,
+        payload: report.xml,
+      }),
       record_count: report.emitted_count,
       payload: report.xml,
       channel_type: params.channel_type,

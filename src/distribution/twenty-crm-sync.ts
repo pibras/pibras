@@ -3,6 +3,9 @@ import type {
   Unit,
   MediaAsset,
   Money,
+  ExposurePolicy,
+  PolicyAction,
+  SharingEvent,
 } from "../../types/mbras.ts";
 import {
   TRUST_TIERS,
@@ -15,6 +18,14 @@ import {
 } from "../survivorship/arbitrator.ts";
 import { RawReceiver } from "../ingestion/raw-receiver.ts";
 import { classifyPropertyStatus } from "../ingestion/mappers/generic-csv-mapper.ts";
+import {
+  ExposurePolicyEvaluator,
+  type ApprovalRecord,
+  type EvaluationResult,
+  type ListingDisplayInput,
+  type ProjectedPropertyPayload,
+} from "../policy/evaluator.ts";
+import { assertSharingGovernance, buildSharingEvent, type SharingGovernance } from "./feed-dispatcher.ts";
 
 /**
  * Payload do objeto Property no TwentyCRM.
@@ -80,15 +91,217 @@ function resolveStatus(val: unknown): Property["property_status"] | null {
   return classified.recognized ? classified.value : null;
 }
 
+/* ------------------------------------------------------------------ *
+ * Saída governada para o Twenty (SaaS externo ao hub)
+ * ------------------------------------------------------------------ */
+
+/** failure_code do SharingEvent quando a política nega o sync. */
+export const CRM_SYNC_POLICY_DENIED = "POLICY_DENIED";
+
+/** Opções de governança do caminho de saída para o CRM. */
+export interface TwentyCRMPolicyOptions {
+  /** Com `policy`, o payload passa pelo ExposurePolicyEvaluator (canal `crm`, perfil `governed`). */
+  policy?: ExposurePolicy | undefined;
+  approval_record?: ApprovalRecord | null | undefined;
+  listing?: ListingDisplayInput | null | undefined;
+  /** Papel avaliado pelas regras (padrão: `crm_sync`). */
+  caller_role?: string | undefined;
+  /** Ação avaliada (padrão: `send`, envio a parceiro fora do hub). */
+  action?: PolicyAction | undefined;
+  /** Allowlist contratual versionada; ausente = só a projeção da política. */
+  allowed_fields?: readonly string[] | undefined;
+}
+
+export interface TwentyCRMSyncParams extends TwentyCRMPolicyOptions {
+  property: Property;
+  unit?: Unit | null | undefined;
+  media_assets?: MediaAsset[] | undefined;
+  policy: ExposurePolicy;
+  /** Referências LGPD do compartilhamento (parceiro, finalidade, base legal, allowlist). */
+  governance: SharingGovernance;
+}
+
+export interface TwentyCRMSyncResult {
+  /** `null` = sync negado pela política; nada sai do hub. */
+  payload: TwentyCRMPropertyPayload | null;
+  sharing_event: SharingEvent;
+  evaluation: EvaluationResult | null;
+  /** Campos canônicos efetivamente enviados (inclui o estrutural `id`). */
+  shared_fields: string[];
+  blocked_reason: string | null;
+}
+
+/** Erro do caminho governado quando a política não permite enviar o imóvel ao CRM. */
+export class TwentyCRMPolicyError extends Error {
+  public readonly reason_code: string;
+
+  constructor(reasonCode: string, message: string) {
+    super(message);
+    this.name = "TwentyCRMPolicyError";
+    this.reason_code = reasonCode;
+  }
+}
+
+type CrmProjection = Pick<ProjectedPropertyPayload, "property" | "unit">;
+
+/** Campo canônico → chave do Twenty. A allowlist e o ledger usam o nome canônico. */
+const CRM_FIELD_MAP: ReadonlyArray<readonly [string, keyof TwentyCRMPropertyPayload & string, (x: CrmProjection) => unknown]> = [
+  ["code", "code", ({ property }) => property.code],
+  ["property_status", "status", ({ property }) => property.property_status],
+  ["asking_price", "askingPriceAmount", ({ property }) => property.asking_price?.amount],
+  ["asking_price", "askingPriceCurrency", ({ property }) => property.asking_price?.currency],
+  ["rent_price", "rentPriceAmount", ({ property }) => property.rent_price?.amount],
+  ["condo_fee", "condoFeeAmount", ({ unit }) => unit?.condo_fee?.amount],
+  ["iptu_annual", "iptuAnnualAmount", ({ unit }) => unit?.iptu_annual?.amount],
+  ["usable_area_m2", "usableAreaM2", ({ unit }) => unit?.usable_area_m2],
+  ["total_area_m2", "totalAreaM2", ({ unit }) => unit?.total_area_m2],
+  ["bedrooms", "bedrooms", ({ unit }) => unit?.bedrooms],
+  ["suites", "suites", ({ unit }) => unit?.suites],
+  ["bathrooms", "bathrooms", ({ unit }) => unit?.bathrooms],
+  ["parking_spaces", "parkingSpaces", ({ unit }) => unit?.parking_spaces],
+  ["address.street", "street", ({ unit }) => unit?.address?.street],
+  ["address.number", "number", ({ unit }) => unit?.address?.number],
+  ["address.complement", "complement", ({ unit }) => unit?.address?.complement],
+  ["address.neighborhood_raw", "neighborhood", ({ unit }) => unit?.address?.neighborhood_raw],
+  ["address.city", "city", ({ unit }) => unit?.address?.city],
+  ["address.state", "state", ({ unit }) => unit?.address?.state],
+  ["address.postal_code", "postalCode", ({ unit }) => unit?.address?.postal_code],
+  ["exclusive", "exclusive", ({ property }) => property.exclusive],
+  ["headline", "headline", ({ property }) => property.headline],
+  ["summary", "summary", ({ property }) => property.summary],
+];
+
+function allowlistGate(allowed: readonly string[] | undefined): (field: string) => boolean {
+  if (allowed === undefined) return () => true;
+  const set = new Set(allowed);
+  return (field) => set.has(field) || set.has(field.split(".")[0] ?? field);
+}
+
+interface GovernedPayload {
+  payload: TwentyCRMPropertyPayload;
+  shared_fields: string[];
+}
+
+function buildGovernedPayload(
+  projection: ProjectedPropertyPayload,
+  source: Property,
+  allowed: readonly string[] | undefined,
+): GovernedPayload {
+  const allows = allowlistGate(allowed);
+  const shared = new Set<string>(["id"]);
+  const fields: Record<string, unknown> = {};
+  for (const [canonical, crmKey, read] of CRM_FIELD_MAP) {
+    const value = read(projection);
+    if (value === undefined || value === null || !allows(canonical)) continue;
+    fields[crmKey] = value;
+    shared.add(canonical);
+  }
+  const photos = allows("media_assets")
+    ? projection.media_assets.map((media) => ({ url: media.url, label: media.media_role }))
+    : [];
+  if (photos.length > 0) shared.add("media_assets");
+  const property = projection.property;
+  const label = typeof fields["headline"] === "string" ? fields["headline"] : `Imóvel ${String(fields["code"] ?? property.id)}`;
+  return {
+    payload: {
+      name: label,
+      pibrasPropertyId: property.id,
+      pibrasUnitId: projection.unit?.id ?? undefined,
+      ...fields,
+      photos,
+      // Carimbo técnico de sincronização (detecção de conflito), não dado pessoal.
+      updatedAt: source.audit?.updated_at,
+    },
+    shared_fields: [...shared],
+  };
+}
+
+function projectForCrm(params: {
+  property: Property;
+  unit?: Unit | null | undefined;
+  media_assets?: MediaAsset[] | undefined;
+} & TwentyCRMPolicyOptions & { policy: ExposurePolicy }): ProjectedPropertyPayload | null {
+  return ExposurePolicyEvaluator.projectForChannel({
+    property: params.property,
+    unit: params.unit,
+    media_assets: params.media_assets,
+    policy: params.policy,
+    approval_record: params.approval_record,
+    listing: params.listing,
+    context: {
+      action: params.action ?? "send",
+      channel_type: "crm",
+      caller_role: params.caller_role ?? "crm_sync",
+      crm_profile: "governed",
+    },
+  });
+}
+
+function denialOf(projection: ProjectedPropertyPayload | null): { code: string; reason: string } | null {
+  if (!projection) return { code: "not_publishable", reason: "exposure policy does not allow sending this property to the CRM" };
+  if (projection.evaluation.decision !== "deny") return null;
+  return { code: projection.evaluation.reason_code, reason: projection.evaluation.reasons[0] ?? "denied by exposure policy" };
+}
+
+/**
+ * Sync de saída governado: política (allowlist versionada, máscara, approval
+ * gate, mídia por direito/visibilidade) e SharingEvent pelo mesmo helper do
+ * FeedDispatcher. Negado = payload `null` e evento `blocked`.
+ */
+export function syncToTwentyCRM(params: TwentyCRMSyncParams): TwentyCRMSyncResult {
+  assertSharingGovernance(params.governance, "syncToTwentyCRM");
+  const allowed = params.allowed_fields ?? params.governance.allowed_fields;
+  const projection = projectForCrm(params);
+  const denial = denialOf(projection);
+  if (denial || !projection) {
+    const reason = denial?.reason ?? "denied by exposure policy";
+    return {
+      payload: null,
+      sharing_event: buildSharingEvent({
+        governance: params.governance, emitted_fields: [], record_count: 0, payload: "", blocked_code: CRM_SYNC_POLICY_DENIED,
+      }),
+      evaluation: projection?.evaluation ?? null,
+      shared_fields: [],
+      blocked_reason: reason,
+    };
+  }
+  const governed = buildGovernedPayload(projection, params.property, allowed);
+  return {
+    payload: governed.payload,
+    sharing_event: buildSharingEvent({
+      governance: params.governance,
+      emitted_fields: governed.shared_fields,
+      record_count: 1,
+      payload: JSON.stringify(governed.payload),
+    }),
+    evaluation: projection.evaluation,
+    shared_fields: governed.shared_fields,
+    blocked_reason: null,
+  };
+}
+
 export class TwentyCRMSync {
   /**
    * Converte uma Property + Unit canônicos para o payload do TwentyCRM.
+   *
+   * Com `policy`, o payload é a projeção governada (canal `crm`, perfil
+   * `governed`) e a negação lança `TwentyCRMPolicyError`. Sem `policy`, o
+   * mapeamento é o legado sem governança: use `syncToTwentyCRM` para qualquer
+   * envio real, que também registra o SharingEvent.
    */
   public static toTwentyCRM(params: {
     property: Property;
     unit?: Unit | null | undefined;
     media_assets?: MediaAsset[] | undefined;
-  }): TwentyCRMPropertyPayload {
+  } & TwentyCRMPolicyOptions): TwentyCRMPropertyPayload {
+    if (params.policy) {
+      const projection = projectForCrm({ ...params, policy: params.policy });
+      const denial = denialOf(projection);
+      if (denial || !projection) {
+        throw new TwentyCRMPolicyError(denial?.code ?? "not_publishable", denial?.reason ?? "denied by exposure policy");
+      }
+      return buildGovernedPayload(projection, params.property, params.allowed_fields).payload;
+    }
     const p = params.property;
     const u = params.unit;
     const photos = (params.media_assets || []).map((m) => ({
@@ -126,6 +339,11 @@ export class TwentyCRMSync {
       summary: p.summary ?? undefined,
       updatedAt: p.audit.updated_at,
     };
+  }
+
+  /** Sync de saída governado com SharingEvent; ver `syncToTwentyCRM`. */
+  public static syncToTwentyCRM(params: TwentyCRMSyncParams): TwentyCRMSyncResult {
+    return syncToTwentyCRM(params);
   }
 
   /**

@@ -1,0 +1,58 @@
+PIBRAS
+Copyright (c) 2026 PIBRAS Maintainers / IBVI
+
+This product is dual-licensed. The licence that applies to a given file is
+determined by its path, using the ordered rules in licenses/APPLICABILITY.md.
+
+1. Code, schemas, type definitions, DDL, validators, tests, fixtures, examples,
+   configuration and other technical artifacts are licensed under the
+   Apache License, Version 2.0. The verbatim text is in LICENSE-CODE.
+   You may obtain a copy of the licence at
+   http://www.apache.org/licenses/LICENSE-2.0
+
+2. Documentation and specification text (including docs/**, the Markdown files
+   at the repository root and mappings/**/*.md) are licensed under the Creative
+   Commons Attribution 4.0 International licence (CC BY 4.0). The verbatim text
+   is in LICENSE-DOCS. See https://creativecommons.org/licenses/by/4.0/
+
+Licensor for both licences: "PIBRAS Maintainers / IBVI" (the maintainers listed
+in MAINTAINERS.md, with IBVI as the initial technical sponsor). See LICENSE.
+The licensor name designates a group of people and a sponsor, not a registered
+legal entity; see GOVERNANCE.md for the governance model.
+
+Attribution notice (Apache-2.0, section 4(d)). Redistributions of the
+Apache-2.0 parts must retain this NOTICE file, or the attribution notices it
+contains, in a NOTICE file or in documentation distributed with the work.
+The contents of this file are informational and do not modify the licence.
+
+Attribution notice (CC BY 4.0). When reusing documentation or specification
+text, credit it as:
+
+  "PIBRAS Standard" by PIBRAS Maintainers / IBVI,
+  https://github.com/pibras/pibras, licensed under CC BY 4.0
+  (https://creativecommons.org/licenses/by/4.0/). Indicate if changes were
+  made.
+
+Third-party material included in this repository:
+
+- Apache License, Version 2.0 (LICENSE-CODE, licenses/Apache-2.0.txt) and
+  Creative Commons Attribution 4.0 International legal code (LICENSE-DOCS,
+  licenses/CC-BY-4.0.txt) are reproduced verbatim and are not relicensed by
+  this project. Source URLs and SHA-256 hashes are recorded in
+  licenses/PROVENANCE.json.
+
+- CODE_OF_CONDUCT.md is adapted from the Contributor Covenant, version 2.1,
+  https://www.contributor-covenant.org/version/2/1/code_of_conduct.html,
+  copyright the Contributor Covenant authors, licensed under CC BY 4.0. It is a
+  free Portuguese translation with project-specific additions; changes were
+  made.
+
+Dependencies declared in package.json and pyproject.toml are not distributed
+in this repository and remain under their own licences.
+
+Patents. Apache-2.0 section 3 grants a patent licence for code contributions.
+CC BY 4.0 grants no patent rights. A patent policy for the normative
+specification text is not yet defined (see LICENSE and GOVERNANCE.md).
+
+This notice is not legal advice, and the licence split was adopted by a
+maintainer decision without an external legal opinion (GOVERNANCE.md).

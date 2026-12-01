@@ -15,8 +15,8 @@ in CI; see `GOVERNANCE.md` for what "neutral" does and does not mean today.
 | Path | Content |
 |---|---|
 | `README.md` | Authority index: the status and role of every document |
-| `GOVERNANCE.md`, `RFC_PROCESS.md`, `MAINTAINERS.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md` | Governance and community documents |
-| `LICENSE`, `LICENSE-CODE`, `LICENSE-DOCS`, `licenses/` | Licence notice, verbatim texts, applicability map, provenance |
+| `GOVERNANCE.md`, `RFC_PROCESS.md`, `MAINTAINERS.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md` | Governance and community documents |
+| `LICENSE`, `NOTICE`, `LICENSE-CODE`, `LICENSE-DOCS`, `licenses/` | Licence notice, attribution notice, verbatim texts, applicability map, provenance |
 | `docs/PIBRAS-STANDARD-v0.2.md` | Current normative standard |
 | `docs/exposure-policy.md`, `docs/lgpd.md`, `docs/privacy-operations.md`, `docs/entity-resolution.md` | Normative companion documents (v0.2) |
 | `docs/PROPERTY-STANDARD-v0.1.md`, `docs/PIBRAS-STANDARD-v0.1.md`, `docs/REVIEW.md`, `docs/REVIEW-FOLLOWUP.md` | Historical, non-authoritative (brand-exempt) |
@@ -36,6 +36,8 @@ in CI; see `GOVERNANCE.md` for what "neutral" does and does not mean today.
 | `tests/golden/`, `tests/contracts/`, `tests/postgres/`, `tests/types/` | Conformance corpus, contract gates, database behaviour tests, TypeScript tests |
 | `governance/` | `release-policy.yaml` and `plan-lock.json` |
 | `.github/workflows/ci.yml` | CI |
+| `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md` | Review ownership and pull-request checklist |
+| `CODE_OF_CONDUCT.md`, `NOTICE` | Community conduct (Contributor Covenant 2.1) and licence attribution notice |
 
 ## Local state
 
@@ -65,18 +67,33 @@ What actually happened (recorded in
   two, either by superseding the plan under a new path or by amending the
   lock's stated procedure, is an open governance decision for the owner.
 - `scripts/check_plan_evidence.py`, which the plan names as the enforcer of
-  immutability, does not exist. The lock is therefore **declarative**, not
-  machine-enforced.
+  immutability, does not exist. Since `5ca1228` the `contracts` job of
+  `.github/workflows/ci.yml` (step "Verify immutable plan against
+  governance/plan-lock.json") recomputes the plan SHA-256 and fails on a
+  mismatch, so the pinned hash is **machine-enforced in CI**. What remains
+  open is the *procedure* question above (same-path re-pin versus a new
+  versioned path), which CI cannot decide.
 
-## Checks that are still manual
+## Controls: what CI enforces and what is still manual
 
-| Check | Last manual result | Enforcement gap |
-|---|---|---|
-| Plan hash equals `governance/plan-lock.json` | Match, 2026-12-01 at `5411f62` | Not in CI; only checked by the local `scripts/qa/task-1.sh`. That script's clone-sentinel check also flags `.omo`, which conflicts with the two tracked `.omo/evidence` manifests above |
-| `LICENSE-CODE`/`LICENSE-DOCS` equal `licenses/*.txt` and `PROVENANCE.json` | Match, 2026-12-01 at `5411f62` (`licenses/APPLICABILITY.md`) | Not in CI |
-| DCO `Signed-off-by` on every commit | Policy effective 2026-12-01 (`CONTRIBUTING.md`) | Not in CI |
-| Every PIBRAS-RFC-001 item covered by `docs/migrations/v0.1.0-to-v0.2.md` | Covered, 2026-12-01 (guide §0) | No test |
-| `tests/postgres/property_public.sql` | Passes locally per `6e58cff` | At base `5411f62`, CI only applied `db/schema.sql`. Wiring it into the `contracts` job is owned by remediation front M5; check `.github/workflows/ci.yml` at the revision in use |
+State at `5ca1228`. The authoritative definition of every CI control is
+`.github/workflows/ci.yml`; this table is a reading aid and must be updated
+whenever that file changes.
+
+| Control | Enforced by | Where | Status |
+|---|---|---|---|
+| Plan hash equals `governance/plan-lock.json` | Inline Python in the `contracts` job (step "Verify immutable plan against governance/plan-lock.json") | `ci.yml` | **In CI.** The local `scripts/qa/task-1.sh` also checks it, and its clone-sentinel check flags `.omo`, which conflicts with the two tracked `.omo/evidence` manifests above (undecided) |
+| `LICENSE-CODE`/`LICENSE-DOCS` equal `licenses/*.txt` and `PROVENANCE.json` (SHA-256) | `scripts/validate_release_policy.py governance/release-policy.yaml`, step "Validate governance gates" | `ci.yml` | **In CI** (SHA-256 only, while the phase is `legal_approved` or later; byte sizes are not checked). Hashes are recorded in `licenses/APPLICABILITY.md` |
+| Release policy gates (`identity`, `rfc`, `legal`), approvals and `review_reference` | `scripts/validate_release_policy.py` and `tests/contracts/test_release_policy.py` | `ci.yml` (`uv run pytest`) | **In CI** |
+| Neutral identity (no branded uppercase token outside exempt paths, banner on exempt files) | `scripts/check_identity.py` | `ci.yml`, step "Validate governance gates" | **In CI** |
+| `tests/postgres/property_public.sql` (fail-closed `property_public`, default-deny case) | `psql -v ON_ERROR_STOP=1 -f tests/postgres/property_public.sql` against PostgreSQL 16, after `db/schema.sql` | `ci.yml`, step "Run property_public behavioral test on PostgreSQL 16" | **In CI.** Closes erratum N7 of PIBRAS-RFC-001 |
+| Deep contract parity JSON Schema x Zod x DDL x OpenAPI (`DEEP-VER`, `DEEP-ENUM`, `DEEP-MNY`, `DEEP-ENT`, `DEEP-TS`, `DEEP-SQL`, `DEEP-PII`) | `scripts/check_deep_contract_parity.py` | `ci.yml`, step "Deep contract parity" | **In CI.** Complements the six narrow rules of `scripts/check_contract_parity.py` |
+| QA script `scripts/qa/task-3.sh` | `bash scripts/qa/task-3.sh --report "$RUNNER_TEMP/task-3-manifest.json"` | `ci.yml`, step "Validate governance gates" | **In CI** |
+| Shell lint of `scripts/qa/*.sh` | `shellcheck` | `ci.yml`, step "Lint QA shell scripts" | **In CI** |
+| Documentation governance (RFC-001 items covered by the migration guide, every tracked file covered by a licence rule, mandatory community files present) | `tests/contracts/test_governance_docs.py` | `ci.yml` (`uv run pytest`) | **In CI** since this revision |
+| DCO `Signed-off-by` on every commit | Maintainer checklist item 7 (`CONTRIBUTING.md`) | — | **Manual.** Policy effective 2026-12-01; no CI job. Pull requests carry a sign-off checkbox (`.github/PULL_REQUEST_TEMPLATE.md`), which is a reminder and not enforcement |
+| Branch protection, required reviews, signed tags | GitHub repository settings | — | **Not verifiable from the repository** (see "Protected main") |
+| Migration SQL for B1 to B5 executed against a seeded v0.1.0 database | — | — | **Not tested.** The guide's SQL is reviewed by reading only |
 
 ## Tags
 

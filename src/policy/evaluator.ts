@@ -10,10 +10,37 @@ import type {
   Property,
   Unit,
 } from "../../types/mbras.ts";
+import { createSensitiveReadAuditEvent, type SensitiveReadAuditEvent } from "../privacy/dsar-service.ts";
 
 /* ------------------------------------------------------------------ *
  * Contrato público
  * ------------------------------------------------------------------ */
+
+/**
+ * Perfil do canal `crm`. `"governed"` trata o CRM como destino externo (o Twenty
+ * é SaaS fora do hub, `docs/privacy-operations.md` §5.1): canais declarados,
+ * approval gate, piso de campos, conjuntos públicos, máscara por nível e filtro
+ * de mídia. Ausente = `"internal"`, por compatibilidade com leituras internas.
+ */
+export type CrmProfile = "internal" | "governed";
+
+/** Exibição do Listing. `hidden` em preço é aceito e tratado como `on_request`. */
+export type ListingPriceDisplay = "visible" | "on_request" | "hidden";
+export type ListingAddressDisplay = "full" | "approximate" | "hidden";
+
+/** Campos do Listing que restringem a projeção (o `property_public` do DDL usa os mesmos). */
+export interface ListingDisplayInput {
+  price_display?: ListingPriceDisplay | null | undefined;
+  address_display?: ListingAddressDisplay | null | undefined;
+  /** Só endurece: vale o mais restritivo entre o Listing e a política. */
+  exposure_level?: ExposureLevel | null | undefined;
+}
+
+/** Exibição efetiva após política, Listing e piso público. */
+export interface ProjectedDisplay {
+  price_display: "visible" | "on_request";
+  address_display: "full" | "approximate" | "hidden";
+}
 
 export interface PolicyEvaluationContext {
   action: PolicyAction;
@@ -30,6 +57,11 @@ export interface PolicyEvaluationContext {
    * estritamente igual; chave ausente ou desconhecida conta como `false`.
    */
   conditions?: Readonly<Record<string, unknown>> | undefined;
+  crm_profile?: CrmProfile | undefined;
+  /** Ator gravado na auditoria de leitura sensível; ausente = `caller_role`. */
+  actor?: string | undefined;
+  /** Entidade lida (auditoria de `evaluate` por campo); ausente = `policy.resource_id`. */
+  entity_id?: string | undefined;
 }
 
 export interface EvaluationResult {
@@ -48,6 +80,11 @@ export interface EvaluationResult {
    * recebem apenas o conjunto público mínimo.
    */
   allowed_fields: string[];
+  /**
+   * Leituras autorizadas de campos sensíveis quando a política audita leituras
+   * (`audit_sensitive_reads`). Ausente = nenhuma leitura sensível a registrar.
+   */
+  audit_events?: SensitiveReadAuditEvent[] | undefined;
 }
 
 export type PolicyEvaluationResult = EvaluationResult;
@@ -60,6 +97,9 @@ export interface ProjectedPropertyPayload {
   unit: Partial<Unit> | null;
   media_assets: ProjectedMediaAsset[];
   evaluation: EvaluationResult;
+  display?: ProjectedDisplay | undefined;
+  /** Leituras sensíveis efetivamente projetadas (sem valores), quando auditadas. */
+  audit_events?: SensitiveReadAuditEvent[] | undefined;
 }
 
 export interface ApprovalRecord {
@@ -81,13 +121,17 @@ export const POLICY_REASON_CODES = {
   approvalScopeMismatch: "approval_scope_mismatch",
   ruleAllow: "rule_allow",
   ruleDeny: "rule_deny",
+  listingDisplayMask: "listing_display_mask",
 } as const;
 
-/** Único canal que não deixa o hub. Todo o resto recebe máscara, gate e piso de campos. */
+/**
+ * Canal tratado como interno por padrão. O `crm` só é interno no perfil
+ * `"internal"`; com `crm_profile: "governed"` recebe máscara, gate e piso.
+ */
 export const INTERNAL_CHANNELS: ReadonlySet<ChannelType> = new Set<ChannelType>(["crm"]);
 
-export function isExternalChannel(channel: ChannelType): boolean {
-  return !INTERNAL_CHANNELS.has(channel);
+export function isExternalChannel(channel: ChannelType, crmProfile?: CrmProfile): boolean {
+  return !INTERNAL_CHANNELS.has(channel) || crmProfile === "governed";
 }
 
 /**
@@ -165,6 +209,75 @@ function requiresOwnerApproval(level: ExposureLevel): boolean {
   return level === "confidential" || level === "off_market";
 }
 
+/**
+ * Precisão do endereço emitido, da mais à menos precisa. `coarse` só reduz as
+ * coordenadas a 2 casas (piso do nível `public`, como no `property_public`).
+ */
+type AddressMask = "exact" | "coarse" | "approximate" | "street_hidden" | "hidden";
+const ADDRESS_MASK_ORDER: readonly AddressMask[] = ["exact", "coarse", "approximate", "street_hidden", "hidden"];
+const LEVEL_ADDRESS_MASK: Readonly<Record<MaskLevel, AddressMask>> = {
+  none: "exact",
+  restricted: "approximate",
+  confidential: "street_hidden",
+};
+const STREET_HIDDEN_FIELDS: readonly string[] = [...RESTRICTED_MASK, "address.street", "floor"];
+/** Campos reportados em `masked_fields` quando o Listing reduz o endereço. */
+const ADDRESS_MASK_FIELDS: Readonly<Record<AddressMask, readonly string[]>> = {
+  exact: [],
+  coarse: [],
+  approximate: RESTRICTED_MASK,
+  street_hidden: STREET_HIDDEN_FIELDS,
+  hidden: [...STREET_HIDDEN_FIELDS, "address.neighborhood_raw", "address.neighborhood_id", "address.city", "address.state"],
+};
+const UNIT_FIELDS_BY_ADDRESS_MASK: Readonly<Record<AddressMask, readonly string[]>> = {
+  exact: [],
+  coarse: [],
+  approximate: ["unit_number", "tower", "building_name"],
+  street_hidden: ["unit_number", "tower", "floor", "building_name"],
+  hidden: ["unit_number", "tower", "floor", "building_name"],
+};
+const PRICE_FIELDS: readonly string[] = ["asking_price", "rent_price"];
+const EXPOSURE_RANK: Readonly<Record<ExposureLevel, number>> = { public: 0, restricted: 1, confidential: 2, off_market: 3 };
+
+function stricterMask(a: AddressMask, b: AddressMask): AddressMask {
+  return ADDRESS_MASK_ORDER.indexOf(a) >= ADDRESS_MASK_ORDER.indexOf(b) ? a : b;
+}
+
+/** Valor desconhecido no Listing falha fechado (oculto). */
+function listingAddressMask(listing: ListingDisplayInput | null | undefined): AddressMask {
+  const display = listing?.address_display;
+  if (display === undefined || display === null || display === "full") return "exact";
+  return display === "approximate" ? "approximate" : "hidden";
+}
+
+function listingHidesPrice(listing: ListingDisplayInput | null | undefined): boolean {
+  const display = listing?.price_display;
+  return display !== undefined && display !== null && display !== "visible";
+}
+
+/** O Listing só endurece a política; nível desconhecido conta como `off_market`. */
+function effectivePolicy(policy: ExposurePolicy, listing: ListingDisplayInput | null | undefined): ExposurePolicy {
+  const level = listing?.exposure_level;
+  if (level === undefined || level === null) return policy;
+  const rank = Object.hasOwn(EXPOSURE_RANK, level) ? EXPOSURE_RANK[level] : EXPOSURE_RANK.off_market;
+  const current = EXPOSURE_RANK[policy.exposure_level] ?? EXPOSURE_RANK.off_market;
+  if (rank <= current) return policy;
+  return { ...policy, exposure_level: Object.hasOwn(EXPOSURE_RANK, level) ? level : "off_market" };
+}
+
+function resolveAddressMask(
+  level: MaskLevel,
+  external: boolean,
+  exposure: ExposureLevel,
+  listing: ListingDisplayInput | null | undefined,
+): AddressMask {
+  const byLevel = LEVEL_ADDRESS_MASK[level];
+  if (!external) return byLevel;
+  const withListing = stricterMask(byLevel, listingAddressMask(listing));
+  // Coordenada exata só sai com `address_display: "full"` explícito.
+  return exposure === "public" && listing?.address_display !== "full" ? stricterMask(withListing, "coarse") : withListing;
+}
+
 /* ------------------------------------------------------------------ *
  * Resolução de regras
  * ------------------------------------------------------------------ */
@@ -218,14 +331,28 @@ function fieldCovers(ruleField: string, requested: string): boolean {
   return ruleField === "*" || ruleField === requested || requested.startsWith(`${ruleField}.`);
 }
 
-/** Regra 6, fail-closed: condição sem fato correspondente (ou não primitiva) é falsa. */
-function conditionsSatisfied(conditions: unknown, facts: RuleFacts["conditions"]): boolean {
+/**
+ * Regra 6, fail-closed:
+ * - Para regras permissivas (`allow` / `mask`), toda condição precisa estar
+ *   presente nos fatos com valor primitivo estritamente igual.
+ * - Para regras restritivas (`deny` / `needs_approval`), uma condição com
+ *   chave desconhecida/ausente dos fatos ou valor não primitivo falha fechado
+ *   (ativa a restrição) para que `default_decision: "allow"` nunca vaze dados
+ *   por condição não suportada.
+ */
+function conditionsSatisfied(
+  conditions: unknown,
+  facts: RuleFacts["conditions"],
+  effect: PolicyDecision,
+): boolean {
   if (conditions === undefined || conditions === null) return true;
-  if (!isPlainObject(conditions)) return false;
-  return Object.entries(conditions).every(
-    ([key, expected]) =>
-      facts !== undefined && Object.hasOwn(facts, key) && isPrimitive(expected) && facts[key] === expected,
-  );
+  const restrictive = effect === "deny" || effect === "needs_approval";
+  if (!isPlainObject(conditions)) return restrictive;
+  return Object.entries(conditions).every(([key, expected]) => {
+    if (!isPrimitive(expected)) return restrictive;
+    if (facts === undefined || !Object.hasOwn(facts, key)) return restrictive;
+    return facts[key] === expected;
+  });
 }
 
 function indexRules(policy: ExposurePolicy): IndexedRule[] {
@@ -251,7 +378,7 @@ function ruleApplies(entry: IndexedRule, facts: RuleFacts, field?: string): bool
   if (field !== undefined && entry.fields.length > 0 && !entry.fields.some((f) => fieldCovers(f, field))) {
     return false;
   }
-  return conditionsSatisfied(entry.rule.conditions, facts.conditions);
+  return conditionsSatisfied(entry.rule.conditions, facts.conditions, entry.effect);
 }
 
 function describeRule(entry: IndexedRule, action: PolicyAction): string {
@@ -316,7 +443,7 @@ function denyResult(reason_code: string, reasons: string[]): EvaluationResult {
   };
 }
 
-function channelDenial(policy: ExposurePolicy, channel: ChannelType): EvaluationResult | null {
+function channelDenial(policy: ExposurePolicy, channel: ChannelType, external: boolean): EvaluationResult | null {
   const allowed = stringList(policy.allowed_channels);
   if (allowed.length > 0) {
     if (allowed.includes(channel) || allowed.includes("*")) return null;
@@ -325,7 +452,7 @@ function channelDenial(policy: ExposurePolicy, channel: ChannelType): Evaluation
     ]);
   }
   // Sem canais declarados, só a exposição explicitamente pública sai do hub.
-  if (!isExternalChannel(channel) || policy.exposure_level === "public") return null;
+  if (!external || policy.exposure_level === "public") return null;
   return denyResult(POLICY_REASON_CODES.channelsUndeclared, [
     `Policy declares no allowed_channels; external channel '${channel}' is denied for exposure level '${policy.exposure_level}'`,
   ]);
@@ -431,9 +558,10 @@ function approvalFailure(
 function approvalGate(
   policy: ExposurePolicy,
   channel: ChannelType,
+  external: boolean,
   approval: ApprovalRecord | null | undefined,
 ): EvaluationResult | null {
-  if (!requiresOwnerApproval(policy.exposure_level) || !isExternalChannel(channel)) return null;
+  if (!requiresOwnerApproval(policy.exposure_level) || !external) return null;
   const failure = approvalFailure(approval, channel);
   if (!failure) return null;
   return denyResult(failure.code, [
@@ -463,17 +591,23 @@ function specFromPaths(paths: Iterable<string>): FieldSpec {
   return spec;
 }
 
+/**
+ * Canal externo recebe a interseção da allowlist com o conjunto público da
+ * entidade (R3-09): uma regra `allow` não libera `external_ids`,
+ * `exclusivity_until`, `last_price_change_at` nem o piso sensível.
+ */
 function projectionSpec(defaults: readonly string[], allowedFields: string[], external: boolean): FieldSpec | null {
   if (allowedFields.length === 0 && !external) return null;
-  const spec = specFromPaths(allowedFields.length > 0 ? [...allowedFields, "id"] : defaults);
-  if (!external) return spec;
-  for (const field of NEVER_EXTERNAL_FIELDS) spec.delete(field);
+  const requested = specFromPaths(allowedFields.length > 0 ? [...allowedFields, "id"] : defaults);
+  if (!external) return requested;
+  const publicHeads = new Set(defaults.map((path) => path.split(".")[0]));
+  const spec: FieldSpec = new Map(
+    [...requested].filter(([key]) => publicHeads.has(key) && !NEVER_EXTERNAL_FIELDS.has(key)),
+  );
   const address = spec.get("address");
-  if (address !== undefined) {
-    const requested = address === null ? PUBLIC_ADDRESS_FIELDS : [...address];
-    spec.set("address", new Set(requested.filter((field) => PUBLIC_ADDRESS_FIELDS.includes(field))));
-  }
-  return spec;
+  if (address === undefined) return spec;
+  const fields = address === null ? PUBLIC_ADDRESS_FIELDS : [...address];
+  return new Map([...spec, ["address", new Set(fields.filter((field) => PUBLIC_ADDRESS_FIELDS.includes(field)))]]);
 }
 
 function pickFields<T extends object>(entity: T, spec: FieldSpec | null): Partial<T> {
@@ -506,17 +640,25 @@ function formatMaskedAddress(address: Partial<Address>): string | null {
   return parts.length > 0 ? parts.join(", ") : null;
 }
 
-function maskAddress(address: Address, level: MaskLevel): Address {
-  if (level === "none") return address;
-  const base: Address = { ...address, number: null, complement: null, postal_code: null };
-  if (level === "restricted") {
-    const latitude = roundCoordinate(address.latitude);
-    const longitude = roundCoordinate(address.longitude);
-    const precision = latitude !== null && longitude !== null ? { geo_precision: "approximate" as const } : {};
-    return { ...base, latitude, longitude, ...precision, formatted: formatMaskedAddress(base) };
-  }
-  const hidden: Address = { ...base, street: null, latitude: null, longitude: null, geo_precision: "none" };
-  return { ...hidden, formatted: formatMaskedAddress(hidden) };
+function coarsenCoordinates(address: Address): Address {
+  if (address.latitude == null && address.longitude == null) return address;
+  const latitude = roundCoordinate(address.latitude);
+  const longitude = roundCoordinate(address.longitude);
+  const precision = latitude !== null && longitude !== null ? { geo_precision: "approximate" as const } : {};
+  return { ...address, latitude, longitude, ...precision };
+}
+
+function maskAddress(address: Address, mask: AddressMask): Address {
+  if (mask === "exact") return address;
+  const coarse = coarsenCoordinates(address);
+  if (mask === "coarse") return coarse;
+  // `building_name` pode chegar em entradas não tipadas e revela o endereço exato.
+  const base = omitKeys({ ...coarse, number: null, complement: null, postal_code: null }, ["building_name"]);
+  if (mask === "approximate") return { ...base, formatted: formatMaskedAddress(base) };
+  const streetHidden: Address = { ...base, street: null, latitude: null, longitude: null, geo_precision: "none" };
+  if (mask === "street_hidden") return { ...streetHidden, formatted: formatMaskedAddress(streetHidden) };
+  // `hidden` segue o `property_public`: sem geografia alguma.
+  return { ...streetHidden, neighborhood_raw: null, neighborhood_id: null, city: null, state: null, formatted: null };
 }
 
 function applyDeniedFields<T extends object>(entity: T, denied: string[]): T {
@@ -528,26 +670,38 @@ function applyDeniedFields<T extends object>(entity: T, denied: string[]): T {
   return { ...result, address: { ...address, ...cleared } };
 }
 
-function maskUnit(unit: Partial<Unit>, level: MaskLevel): Partial<Unit> {
-  if (level === "none") return unit;
-  const omitted = level === "confidential" ? ["unit_number", "tower", "floor"] : ["unit_number", "tower"];
-  const masked = omitKeys(unit, omitted);
-  return unit.address ? { ...masked, address: maskAddress(unit.address, level) } : masked;
+function maskUnit(unit: Partial<Unit>, mask: AddressMask): Partial<Unit> {
+  if (mask === "exact") return unit;
+  const masked = omitKeys(unit, UNIT_FIELDS_BY_ADDRESS_MASK[mask]);
+  return unit.address ? { ...masked, address: maskAddress(unit.address, mask) } : masked;
 }
+
+/** TLDs reservados (RFC 2606/6761): nunca resolvem para um CDN público. */
+const RESERVED_MEDIA_TLDS: readonly string[] = ["invalid", "localhost", "test", "example"];
 
 function isPublicMediaUrl(url: unknown): boolean {
   if (typeof url !== "string") return false;
   try {
-    return new URL(url).protocol === "https:";
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    return parsed.protocol === "https:" && host !== "" &&
+      !RESERVED_MEDIA_TLDS.some((tld) => host === tld || host.endsWith(`.${tld}`));
   } catch {
     return false;
   }
 }
 
-/** Canal externo só recebe mídia pública, com direito comprovado, via https e sem documentos. */
+/** Com `audit` presente, só o estado `active` é distribuível (rascunho do uploader fica de fora). */
+function isActiveAsset(asset: MediaAsset): boolean {
+  const audit: unknown = (asset as { audit?: unknown }).audit;
+  return audit === undefined || audit === null || (isPlainObject(audit) && audit["record_state"] === "active");
+}
+
+/** Canal externo só recebe mídia ativa, pública, com direito comprovado, via https e sem documentos. */
 function filterMedia(media: MediaAsset[], external: boolean): ProjectedMediaAsset[] {
-  if (!external) return structuredClone(media);
-  return media
+  const active = (Array.isArray(media) ? media : []).filter(isActiveAsset);
+  if (!external) return structuredClone(active);
+  return active
     .filter(
       (asset) =>
         asset.visibility === "public" &&
@@ -556,6 +710,84 @@ function filterMedia(media: MediaAsset[], external: boolean): ProjectedMediaAsse
         isPublicMediaUrl(asset.url),
     )
     .map((asset) => structuredClone(omitKeys(asset, INTERNAL_MEDIA_FIELDS)) as ProjectedMediaAsset);
+}
+
+/* ------------------------------------------------------------------ *
+ * Auditoria de leitura sensível (R3-05)
+ * ------------------------------------------------------------------ */
+
+const PERSONAL_LEAF_FIELDS: ReadonlySet<string> = new Set(["tax_id", "email", "phone", "whatsapp", "legal_name"]);
+const READ_ACTIONS: ReadonlySet<PolicyAction> = new Set<PolicyAction>(["read", "export"]);
+
+function isSensitiveField(path: string): boolean {
+  const segments = path.split(".");
+  return (
+    NEVER_EXTERNAL_FIELDS.has(segments[0] ?? "") ||
+    RESTRICTED_MASK.some((masked) => overlaps(masked, path)) ||
+    PERSONAL_LEAF_FIELDS.has(segments.at(-1) ?? "")
+  );
+}
+
+interface SensitiveRead {
+  entity_type: string;
+  entity_id: string;
+  field: string;
+}
+
+function hasValue(value: unknown): boolean {
+  return value !== null && value !== undefined && !(Array.isArray(value) && value.length === 0);
+}
+
+/** Campos sensíveis com valor presente na entidade projetada (nunca o valor em si). */
+function sensitiveReadsOf(entityType: string, entity: object | null): SensitiveRead[] {
+  if (!entity) return [];
+  const record = entity as Record<string, unknown>;
+  const entityId = nonEmpty(record["id"]) ? record["id"] : `${entityType}:unidentified`;
+  return Object.entries(record).flatMap(([key, value]) => {
+    const paths = key === "address" && isPlainObject(value)
+      ? Object.entries(value).filter(([, nested]) => hasValue(nested)).map(([nested]) => `address.${nested}`)
+      : hasValue(value) ? [key] : [];
+    return paths.filter(isSensitiveField).map((field) => ({ entity_type: entityType, entity_id: entityId, field }));
+  });
+}
+
+/** Delegado a `createSensitiveReadAuditEvent`: só `audit_sensitive_reads === false` desliga (DDL `DEFAULT true`). */
+function auditReads(policy: ExposurePolicy, context: PolicyEvaluationContext, reads: SensitiveRead[]): SensitiveReadAuditEvent[] {
+  if (reads.length === 0) return [];
+  const actor = nonEmpty(context.actor) ? context.actor : nonEmpty(context.caller_role) ? context.caller_role : "unknown_caller";
+  return reads.flatMap((read) => {
+    const event = createSensitiveReadAuditEvent({ policy, ...read, actor });
+    return event ? [event] : [];
+  });
+}
+
+function fieldReads(policy: ExposurePolicy, context: PolicyEvaluationContext, decision: PolicyDecision): SensitiveRead[] {
+  const field = context.field;
+  if (field === undefined || !isPublishable(decision) || !READ_ACTIONS.has(context.action) || !isSensitiveField(field)) return [];
+  const entityId = nonEmpty(context.entity_id) ? context.entity_id : nonEmpty(policy.resource_id) ? policy.resource_id : `policy:${policy.id}`;
+  return [{ entity_type: nonEmpty(policy.resource_type) ? policy.resource_type : "property", entity_id: entityId, field }];
+}
+
+/* ------------------------------------------------------------------ *
+ * Exibição dirigida pelo Listing (R3-01)
+ * ------------------------------------------------------------------ */
+
+function withListingMasks(evaluation: EvaluationResult, masks: readonly string[]): EvaluationResult {
+  const added = masks.filter((field) => !evaluation.masked_fields.includes(field));
+  if (added.length === 0) return evaluation;
+  const upgraded = evaluation.decision === "allow";
+  return {
+    ...evaluation,
+    decision: upgraded ? "mask" : evaluation.decision,
+    reason_code: upgraded ? POLICY_REASON_CODES.listingDisplayMask : evaluation.reason_code,
+    reasons: [...evaluation.reasons, `Listing display masks: ${added.join(", ")}`],
+    masked_fields: [...evaluation.masked_fields, ...added],
+  };
+}
+
+function displayOf(priceHidden: boolean, mask: AddressMask): ProjectedDisplay {
+  const address_display = mask === "hidden" ? "hidden" : mask === "approximate" || mask === "street_hidden" ? "approximate" : "full";
+  return { price_display: priceHidden ? "on_request" : "visible", address_display };
 }
 
 /* ------------------------------------------------------------------ *
@@ -569,10 +801,10 @@ export class ExposurePolicyEvaluator {
    * empate resolvido por deny > needs_approval > mask > allow.
    */
   public static evaluate(policy: ExposurePolicy, context: PolicyEvaluationContext): EvaluationResult {
-    const blocked = channelDenial(policy, context.channel_type);
+    const external = isExternalChannel(context.channel_type, context.crm_profile);
+    const blocked = channelDenial(policy, context.channel_type, external);
     if (blocked) return blocked;
 
-    const external = isExternalChannel(context.channel_type);
     const facts: RuleFacts = { action: context.action, caller_role: context.caller_role, conditions: context.conditions };
     const field = context.field;
 
@@ -623,6 +855,7 @@ export class ExposurePolicyEvaluator {
 
     const final = strongest(verdicts);
     const publishable = isPublishable(final.decision);
+    const auditEvents = auditReads(policy, context, fieldReads(policy, context, final.decision));
     return {
       decision: final.decision,
       reason_code: final.reason_code,
@@ -631,13 +864,16 @@ export class ExposurePolicyEvaluator {
       masked_fields: publishable ? maskedFields : [],
       denied_fields: final.decision === "deny" ? deniedFields : field === undefined ? deniedFields : [],
       allowed_fields: publishable ? allowedFields : [],
+      ...(auditEvents.length > 0 ? { audit_events: auditEvents } : {}),
     };
   }
 
   /**
    * Projeta Property, Unit e mídia para um canal. Canais externos recebem só a
-   * allowlist (ou o conjunto público mínimo), nunca os campos do piso sensível,
-   * com máscara por nível de exposição e mídia filtrada por visibilidade/direito.
+   * interseção da allowlist com o conjunto público, nunca o piso sensível, com
+   * máscara por nível de exposição, exibição do Listing (`price_display`,
+   * `address_display`), coordenadas reduzidas no nível `public` e mídia ativa
+   * filtrada por visibilidade/direito.
    */
   public static projectForChannel(params: {
     property: Property;
@@ -646,37 +882,52 @@ export class ExposurePolicyEvaluator {
     policy: ExposurePolicy;
     context: PolicyEvaluationContext;
     approval_record?: ApprovalRecord | null | undefined;
+    listing?: ListingDisplayInput | null | undefined;
   }): ProjectedPropertyPayload | null {
     const channel = params.context.channel_type;
-    const gate = approvalGate(params.policy, channel, params.approval_record);
+    const external = isExternalChannel(channel, params.context.crm_profile);
+    const policy = effectivePolicy(params.policy, params.listing);
+    const gate = approvalGate(policy, channel, external, params.approval_record);
     if (gate) {
-      return { property: {}, unit: null, media_assets: [], evaluation: gate };
+      return { property: {}, unit: null, media_assets: [], evaluation: gate, display: displayOf(true, "hidden") };
     }
 
-    const evaluation = this.evaluate(params.policy, { ...params.context, field: undefined });
+    const baseEvaluation = this.evaluate(policy, { ...params.context, field: undefined });
     // Somente 'allow' e 'mask' são publicáveis: emitir algo que aguarda
     // aprovação equivale a publicar sem ela.
-    if (!isPublishable(evaluation.decision)) return null;
+    if (!isPublishable(baseEvaluation.decision)) return null;
 
-    const external = isExternalChannel(channel);
-    const level = maskLevelFor(params.policy.exposure_level, evaluation.decision, external);
+    const level = maskLevelFor(policy.exposure_level, baseEvaluation.decision, external);
+    const priceHidden = level === "confidential" || (external && listingHidesPrice(params.listing));
+    const addressMask = resolveAddressMask(level, external, policy.exposure_level, params.listing);
+    const evaluation = external
+      ? withListingMasks(baseEvaluation, [
+          ...(listingHidesPrice(params.listing) ? PRICE_FIELDS : []),
+          ...ADDRESS_MASK_FIELDS[listingAddressMask(params.listing)],
+        ])
+      : baseEvaluation;
     const denied = evaluation.denied_fields.filter((path) => path !== "*");
 
     const pickedProperty = pickFields(params.property, projectionSpec(PUBLIC_PROPERTY_FIELDS, evaluation.allowed_fields, external));
-    const property = level === "confidential" ? omitKeys(pickedProperty, ["asking_price", "rent_price"]) : pickedProperty;
-
+    const property = applyDeniedFields(priceHidden ? omitKeys(pickedProperty, PRICE_FIELDS) : pickedProperty, denied);
     const unit = params.unit
       ? maskUnit(
           applyDeniedFields(pickFields(params.unit, projectionSpec(PUBLIC_UNIT_FIELDS, evaluation.allowed_fields, external)), denied),
-          level,
+          addressMask,
         )
       : null;
 
+    const auditEvents = auditReads(policy, params.context, [
+      ...sensitiveReadsOf("property", property),
+      ...sensitiveReadsOf("unit", unit),
+    ]);
     return {
-      property: applyDeniedFields(property, denied),
+      property,
       unit,
       media_assets: filterMedia(params.media_assets ?? [], external),
       evaluation,
+      display: displayOf(priceHidden, addressMask),
+      ...(auditEvents.length > 0 ? { audit_events: auditEvents } : {}),
     };
   }
 }

@@ -10,7 +10,16 @@ As regras de decisão estão em [`GOVERNANCE.md`](GOVERNANCE.md) e
 | Ronaldo | Patrocinadores iniciais: ver [conflito de interesses](GOVERNANCE.md#conflito-de-interesses) | Mantenedor; aprovador de RFC; aprovador dos gates `identity`, `rfc` e `legal`; release manager; contato de segurança | 2026-07-10 (baseline) |
 
 **Contato.** Use issues e PRs em `https://github.com/pibras/pibras`. Para
-vulnerabilidades, siga [`SECURITY.md`](SECURITY.md); nunca use issue pública.
+vulnerabilidades, siga [`SECURITY.md`](SECURITY.md); nunca use issue pública. Para
+relatos de conduta, siga [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+
+**Identificação verificável pendente.** Este arquivo ainda não registra o
+handle público do mantenedor no GitHub, nem sobrenome. Enquanto isso, a
+aprovação registrada em `governance/release-policy.yaml` só é verificável pela
+referência do PR (`review_reference`). `.github/CODEOWNERS` usa o handle de
+equipe `@pibras/maintainers`, cuja existência também não foi verificada; o
+arquivo explica as limitações. Registrar o handle é uma decisão do próprio
+mantenedor.
 
 ## Situação: mantenedor único
 

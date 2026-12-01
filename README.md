@@ -73,7 +73,7 @@ Os exemplos descrevem **o mesmo imóvel fictício** (`EX18495`) em cada superfí
 | [`examples/listing.masked.sample.json`](examples/listing.masked.sample.json) | `$defs/Listing` | Anúncio público com `price_display: "on_request"` e `address_display: "approximate"`. Mostra a separação entre título/descrição públicos e internos. | Passo 2 com `Listing` |
 | [`examples/property.public.sample.json`](examples/property.public.sample.json) | Linha da view `property_public` (`db/schema.sql`) | Projeção pública minimizada desse anúncio. O preço vem `null` (sob consulta), as coordenadas têm duas casas decimais e não há endereço, matrícula, PII nem scores. | `uv run scripts/export_schema_org.py --input examples/property.public.sample.json --round-trip` |
 | [`examples/exposure-policy.sample.json`](examples/exposure-policy.sample.json) | `$defs/ExposurePolicy` | Política default-deny com prioridade, papéis e campos sensíveis. Decisões esperadas na tabela abaixo. | Passo 2 com `ExposurePolicy` |
-| [`examples/import-batch.sample.csv`](examples/import-batch.sample.csv) | Entrada de importação (`GenericCSVMapper`) | CSV brasileiro RFC 4180 (UTF-8, vírgula, aspas) com preços `"R$ 4.250.000,00"`, áreas `"182,50"` e complemento com vírgula. | Ver alerta abaixo |
+| [`examples/import-batch.sample.csv`](examples/import-batch.sample.csv) | Entrada de importação (`GenericCSVMapper`) | CSV brasileiro RFC 4180 (UTF-8, vírgula, aspas) com preços `"R$ 4.250.000,00"`, áreas `"182,50"` e complemento com vírgula. | `npm run cli -- import-csv examples/import-batch.sample.csv` (ver nota abaixo) |
 
 Decisões esperadas para `exposure-policy.sample.json`, pela semântica normativa de [`docs/exposure-policy.md`](docs/exposure-policy.md) (calculadas com o avaliador do runner de conformidade):
 
@@ -89,10 +89,10 @@ Decisões esperadas para `exposure-policy.sample.json`, pela semântica normativ
 
 Notas de adoção:
 
-- **Endereço aproximado ainda expõe o nome do edifício.** Em `property_public`, `address_display: "approximate"` mantém `building_name`; só `hidden` o remove. Se o nome do edifício identifica o imóvel, use `hidden` ou deixe o nome vazio. No exemplo ele é `null`.
-- **O avaliador TypeScript de referência é parcial.** `src/policy/evaluator.ts` não aplica `conditions` nem a precedência por campo da norma. Veja a [matriz de implementação](docs/profiles/high-end-brokerage-implementation-matrix.md) e não o use como prova de conformidade.
+- **Endereço aproximado omite o nome do edifício.** Em `property_public`, `address_display: "approximate"` mantém apenas bairro, cidade e UF, com coordenadas arredondadas a duas casas decimais, e **omite** `building_name`; `hidden` anula também cidade, UF, bairro e coordenadas. Isso é definido pelo DDL de `db/schema.sql` e exercitado em `tests/postgres/property_public.sql`. No exemplo, `building_name` é `null`.
+- **O avaliador TypeScript de referência não é prova de conformidade.** `src/policy/evaluator.ts` aplica `conditions` em modo fail-closed, filtra regras por campo e resolve por faixa de prioridade, com desempate `deny > needs_approval > mask > allow` (testes `E3-03` em `tests/types/security-and-privacy-hardening.test.ts`). Ainda assim, a semântica normativa é a de [`docs/exposure-policy.md`](docs/exposure-policy.md), exercida pelo runner Python sobre o corpus golden. Veja a [matriz de implementação](docs/profiles/high-end-brokerage-implementation-matrix.md) para o que permanece parcial.
 
-> **Alerta: não importe este CSV com `npm run cli -- import-csv`.** O CLI de referência divide linhas por vírgula sem tratar aspas. Com este arquivo, ele **corrompe valores em silêncio** e ainda reporta sucesso: área útil vira o número da unidade, quartos viram `50` e preços viram poucos centavos. Leia o CSV com um parser RFC 4180 e passe cada linha (objeto `cabeçalho -> valor`) para `GenericCSVMapper.mapRow`, que interpreta corretamente `"R$ 4.250.000,00"` como `425000000` centavos. O mapper genérico também ignora `codigo`, `tipo` e `finalidade` (todo registro vira `apartment`/`sale`/`draft`). Detalhes em [`mappings/`](#mapeamentos-e-crosswalks).
+> **Nota: `import-csv` usa parser RFC 4180.** O CLI de referência lê aspas, delimitadores dentro de campo, quebras de linha embutidas, BOM, `;` ou `,` como delimitador e exportações Windows-1252, e envia linhas inválidas para a fila de falhas (testes `E4-23` em `tests/types/runtime-hardening.test.ts`). Com este arquivo, `"R$ 4.250.000,00"` vira `425000000` centavos. Limites que continuam valendo: o mapper genérico **não** mapeia `codigo` (`code: null`, `external_ids: []`), e `tipo` e `finalidade` são lidos (`tipo` fora do vocabulário vira `other` com o aviso `property_type_unrecognized` em `audit.data_quality.warnings`; `finalidade` fora do vocabulário cai em `sale`, **sem** aviso). Detalhes em [`mappings/`](#mapeamentos-e-crosswalks).
 
 ### 4. Rode a conformidade e interprete o resultado (≈5 min)
 
@@ -144,9 +144,10 @@ O README é o índice de autoridade. Ele não substitui os documentos técnicos;
 | [`docs/entity-resolution.md`](docs/entity-resolution.md) | Normativo v0.2 | Deduplicação, survivorship e revisão. |
 | [`docs/PROPERTY-STANDARD-v0.1.md`](docs/PROPERTY-STANDARD-v0.1.md) | Baseline histórica v0.1.0 | Referência de compatibilidade v1 dos artefatos em `schema/`, `types/` e `db/`, cujos nomes de arquivo ficam preservados até v2.0. Não decide conflitos com a v0.2. |
 | [`docs/PIBRAS-STANDARD-v0.1.md`](docs/PIBRAS-STANDARD-v0.1.md) | Fundador / histórico | Consolidação original da visão, terminologia, manifesto e roadmap. |
-| [`docs/VERSIONING.md`](docs/VERSIONING.md) | Processo | Versões, RFCs, compatibilidade e promoção de draft. Sua tabela de versões ainda rotula a v0.1.0 como "Baseline técnica atual". Pela RFC-001 (item 2), prevalece a v0.2. |
+| [`docs/VERSIONING.md`](docs/VERSIONING.md) | Processo | Versões, RFCs, compatibilidade e promoção de draft. Sua tabela de versões já trata a v0.1.0 como baseline histórica / compatibilidade v1 e a v0.2 como vigente. |
 | [`GOVERNANCE.md`](GOVERNANCE.md) | Governança | Papéis, autoridade de mudança e rito de publicação. |
 | [`RFC_PROCESS.md`](RFC_PROCESS.md) | Processo | Como propor, revisar e aceitar mudanças normativas. |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), [`SECURITY.md`](SECURITY.md), [`MAINTAINERS.md`](MAINTAINERS.md), [`NOTICE`](NOTICE) | Comunidade | Como contribuir (DCO 1.1), conduta (Contributor Covenant 2.1), reporte de vulnerabilidades, quem mantém o projeto e atribuição das licenças. |
 | [`docs/rfcs/`](docs/rfcs/) | RFCs | [PIBRAS-RFC-001](docs/rfcs/accepted-001-v0.2-reconciliation.md) aceita (v0.2). Os drafts de Offer FSM, Money/Settlement e Presentation Context não foram atribuídos e não têm efeito até aprovação. |
 | [`docs/lgpd-mitos-e-realidade.md`](docs/lgpd-mitos-e-realidade.md) | Guia interpretativo | Mitos populares, realidade jurídica e controles operacionais da LGPD. |
 | [`docs/vision/intermediacao-alto-padrao.md`](docs/vision/intermediacao-alto-padrao.md) | Informative Draft | Hipóteses sociotécnicas; não altera o core. |
@@ -170,8 +171,8 @@ O README é o índice de autoridade. Ele não substitui os documentos técnicos;
 
 | Arquivo | Direção | Status |
 |---|---|---|
-| [`mappings/kenlo-to-pibras.md`](mappings/kenlo-to-pibras.md) | Kenlo (JSON) -> PIBRAS | Informativo; lacunas K1-K9 verificadas executando o mapper |
-| [`mappings/zap-vrsync-to-pibras.md`](mappings/zap-vrsync-to-pibras.md) | ZAP/VivaReal (XML) -> PIBRAS | Informativo; lacunas Z1-Z11 verificadas, cobertura VRSync parcial |
+| [`mappings/kenlo-to-pibras.md`](mappings/kenlo-to-pibras.md) | Kenlo (JSON) -> PIBRAS | Informativo; sincronizado com `5ca1228`. K1, K2, K4, K5, K6 e K7 corrigidas; restam K3, K8 e K9 |
+| [`mappings/zap-vrsync-to-pibras.md`](mappings/zap-vrsync-to-pibras.md) | ZAP/VivaReal (XML) -> PIBRAS | Informativo; sincronizado com `5ca1228`. Z1-Z4, Z7 e Z9-Z11 corrigidas; restam Z5, Z6 e Z8, e a cobertura VRSync é parcial |
 | [`mappings/schema-org-to-pibras.md`](mappings/schema-org-to-pibras.md) | PIBRAS -> schema.org | Candidato executável (exportador + round-trip no runner) |
 | [`mappings/portal-feed-notes.md`](mappings/portal-feed-notes.md) | PIBRAS -> feed de portal | Notas de distribuição |
 | [`mappings/reso-to-pibras.md`](mappings/reso-to-pibras.md) | RESO <-> PIBRAS | Bloqueado preventivamente por revisão de licença |
@@ -181,7 +182,7 @@ O README é o índice de autoridade. Ele não substitui os documentos técnicos;
 | Superfície | Estado | Detalhe |
 |---|---|---|
 | npm (`package.json` 0.2.0) | **Preparado, não publicado** (`"private": true`) | `exports`: `.` e `./types` (schemas Zod), `./schema` (JSON Schema), `./openapi.yaml`, `./cli`, `./reference` (implementação de referência). `npm run build` usa [`tsconfig.build.json`](tsconfig.build.json) e emite `.js` + `.d.ts` em `dist/`; `prepack` recompila antes de empacotar. |
-| Binário `pibras` | Declarado, **ainda não executável** | `bin` aponta para `src/cli/pibras-cli.ts`, que não tem shebang e cuja detecção de execução direta falha via symlink. Use `npm run cli -- <comando> <arquivo>`. |
+| Binário `pibras` | Declarado, **ainda não executável** | `bin` aponta para `src/cli/pibras-cli.ts`, que não tem shebang, e para um `.ts`, não para `dist/`. A detecção de execução direta resolve symlinks (`realpathSync`), então o limite que resta é o `bin` não executável. Use `npm run cli -- <comando> <arquivo>`, por exemplo `npm run cli -- validate examples/property.sample.json`. |
 | Python (`pyproject.toml`) | Projeto virtual, não distribuível | Sem `[build-system]`. A versão do projeto fica em `0.1.0` porque `uv.lock` registra a raiz nessa versão. |
 | Runtimes | Pins exatos | `engines` e `requires-python` fixam a toolchain do CI. Faixas para consumidores dependem da publicação. |
 
@@ -207,7 +208,7 @@ Durante a janela de compatibilidade, `property.code` ainda existe para não queb
 
 ## Verificação local (mantenedores)
 
-O roteiro completo de contribuição e de mantenedor fica em [`CONTRIBUTING.md`](CONTRIBUTING.md). Os checks canônicos, os mesmos do CI, são:
+O roteiro completo de contribuição e de mantenedor fica em [`CONTRIBUTING.md`](CONTRIBUTING.md), que espelha **todos** os passos de [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Abaixo está só o subconjunto de verificação rápida; ele não substitui a lista completa:
 
 ```bash
 uv sync --frozen && npm ci
@@ -233,5 +234,5 @@ Estado em 2026-12-01: `governance/release-policy.yaml` está em `phase: legal_ap
 4. ~~Promover o runner de conformidade para CI.~~ Concluído: job `conformance` em [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 5. Completar a migração de `Owner` para `Party`/`Ownership` sem remover compatibilidade. **Aberto.**
 6. Cortar um release candidate assinado e publicar os pacotes; os estágios `rc` e `final` não foram alcançados. **Aberto.**
-7. Tornar a implementação de referência uma ferramenta de adoção: comando `pibras validate`, parser CSV RFC 4180, binário executável e correção das lacunas dos crosswalks. **Aberto.**
+7. Tornar a implementação de referência uma ferramenta de adoção. **Parcialmente concluído:** o comando `pibras validate` (cobre `Property` e `Unit`), o parser CSV RFC 4180 e a correção da maioria das lacunas dos crosswalks Kenlo e ZAP estão no código (ver [`CHANGELOG.md`](CHANGELOG.md)). **Aberto:** binário executável (`bin` para `dist/` com shebang, e CI de `build` + `npm pack`), `validate` para as demais entidades, e as lacunas restantes K3, K8, K9, Z5, Z6 e Z8 dos crosswalks.
 8. Ampliar a governança com mantenedores ou aprovadores de organizações distintas e um domínio neutro único para `$id` e API. **Aberto.**

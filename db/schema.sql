@@ -22,9 +22,17 @@
 --     legacy_import_qualification, data_subject_request, retention_policy)
 --     carrega tenant_id NOT NULL; field_allowlist e sharing_event impõem
 --     coerência de tenant por trigger.
---   * GRANTs/RLS são responsabilidade da implantação. property_public é a
---     única superfície destinada a papéis públicos; property_full e as
---     tabelas base nunca devem ser concedidas a eles.
+--   * RLS é responsabilidade da implantação. property_public é a única
+--     superfície destinada a papéis públicos: o papel pibras_public_reader
+--     (criado no fim deste arquivo) recebe SELECT só nela; property_full e as
+--     tabelas base nunca devem ser concedidas a ele.
+--
+-- Trilhas (v0.2): price_history e status_history são preenchidas por trigger
+-- de property; audit_log, price_history, status_history e sharing_event são
+-- append-only (UPDATE, DELETE e TRUNCATE rejeitados).
+-- Migração de uma instância v0.1.0: db/migrations/v0.1.0-to-v0.2/.
+-- Teste comportamental: tests/postgres/property_public.sql e
+-- tests/postgres/governance.sql.
 -- =====================================================================
 
 BEGIN;
@@ -38,7 +46,8 @@ SET search_path TO mbras, public;
 -- Enums canônicos
 -- ---------------------------------------------------------------------
 CREATE TYPE source_system   AS ENUM ('mbras_internal','twenty_crm','kenlo','vista','jetimob','imobzi','tecimob','orulo','zap_vivareal','olx','xml_generic','csv_import','excel_import','manual','other');
-CREATE TYPE audit_change_type AS ENUM ('insert','update','delete');
+-- read: leitura sensível auditada (ExposurePolicy.audit_sensitive_reads).
+CREATE TYPE audit_change_type AS ENUM ('insert','update','delete','read');
 CREATE TYPE record_state    AS ENUM ('draft','pending_review','active','conflict','duplicate','rejected','archived');
 CREATE TYPE property_type   AS ENUM ('apartment','penthouse','house','house_condo','studio','loft','flat','land','farm','commercial_room','commercial_building','warehouse','hotel','whole_building','other');
 CREATE TYPE transaction_type AS ENUM ('sale','rent','sale_rent','season_rent');
@@ -339,6 +348,10 @@ CREATE TABLE unit (
 );
 CREATE INDEX idx_unit_building ON unit(building_id);
 CREATE INDEX idx_unit_matricula ON unit(matricula) WHERE matricula IS NOT NULL;
+-- Matrícula é a chave durável da unidade física: só uma unidade sobrevivente
+-- (não marcada como duplicata) pode carregá-la.
+CREATE UNIQUE INDEX uq_unit_matricula_survivor ON unit(matricula)
+  WHERE matricula IS NOT NULL AND duplicate_of_unit_id IS NULL;
 CREATE INDEX idx_unit_dedupe_key ON unit(dedupe_key) WHERE dedupe_key IS NOT NULL;
 CREATE INDEX idx_unit_normalized_address_key ON unit(normalized_address_key) WHERE normalized_address_key IS NOT NULL;
 CREATE INDEX idx_unit_geo ON unit(addr_latitude, addr_longitude);
@@ -490,7 +503,9 @@ CREATE TABLE property_external_id (
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (property_id, namespace, key, value)
 );
-CREATE INDEX idx_property_external_id_lookup ON property_external_id(namespace, key, value);
+-- Um identificador externo aponta para um único imóvel. As três colunas são
+-- NOT NULL, então o índice único cobre todas as linhas e também serve à busca.
+CREATE UNIQUE INDEX uq_property_external_id_value ON property_external_id(namespace, key, value);
 
 -- =====================================================================
 -- PropertyIntelligence (1:1 com Property — camada premium)
@@ -558,7 +573,8 @@ CREATE TABLE party (
   notes           TEXT,
   legal_basis     TEXT,
   processing_purpose TEXT,
-  retention_policy_id UUID,  -- FK -> retention_policy.id (soft ref)
+  -- retention_policy é criada antes de party, então a FK é real (sem ciclo).
+  retention_policy_id UUID REFERENCES retention_policy(id) ON DELETE SET NULL,
   data_subject_request_ids UUID[] NOT NULL DEFAULT '{}',
   src_system      source_system NOT NULL,
   src_record_id   TEXT,
@@ -575,6 +591,7 @@ CREATE TABLE party (
 );
 CREATE INDEX idx_party_tax_id ON party(tax_id) WHERE tax_id IS NOT NULL;
 CREATE INDEX idx_party_tenant ON party(tenant_id);
+CREATE INDEX idx_party_retention_policy ON party(retention_policy_id) WHERE retention_policy_id IS NOT NULL;
 CREATE TRIGGER trg_party_touch BEFORE UPDATE ON party FOR EACH ROW EXECUTE FUNCTION touch_row();
 
 CREATE TABLE ownership (
@@ -602,9 +619,11 @@ CREATE TABLE ownership (
   CHECK (num_nonnulls(unit_id, property_id) = 1),
   CHECK (ends_at IS NULL OR starts_at IS NULL OR ends_at >= starts_at)
 );
--- A soma de participação ativa por recurso não pode exceder 100%. Um CHECK
+-- A soma de participação vigente por recurso não pode exceder 100%. Um CHECK
 -- de tabela não alcança outras linhas, então a regra vive em trigger.
--- Linhas com ownership_pct NULL (participação não declarada) são ignoradas.
+-- Ficam fora da soma: linhas com ownership_pct NULL (participação não
+-- declarada) e vínculos encerrados (ends_at < CURRENT_DATE), que permanecem
+-- como histórico de titularidade sem bloquear o titular atual.
 CREATE OR REPLACE FUNCTION enforce_ownership_total() RETURNS trigger AS $$
 DECLARE
   total NUMERIC;
@@ -614,6 +633,7 @@ BEGIN
   WHERE o.record_state = 'active'
     AND o.ownership_pct IS NOT NULL
     AND o.owner_role = 'owner'
+    AND (o.ends_at IS NULL OR o.ends_at >= CURRENT_DATE)
     AND (
       (NEW.unit_id     IS NOT NULL AND o.unit_id     = NEW.unit_id) OR
       (NEW.property_id IS NOT NULL AND o.property_id = NEW.property_id)
@@ -622,7 +642,8 @@ BEGIN
   IF total > 100 THEN
     RAISE EXCEPTION
       'aggregate ownership for this resource would reach % percent, exceeding 100',
-      total;
+      total
+      USING ERRCODE = 'check_violation';
   END IF;
   RETURN NEW;
 END;
@@ -825,7 +846,9 @@ CREATE TABLE media_asset (
   media_rights media_rights DEFAULT 'owned',
   visibility   exposure_level DEFAULT 'public',
   is_cover     BOOLEAN NOT NULL DEFAULT false,
-  checksum     TEXT,                      -- hash perceptual/MD5 para dedupe
+  checksum     TEXT,                      -- hash criptográfico do arquivo (dedupe exato)
+  -- hash perceptual de 64 bits (dedupe visual); mesmo pattern do contrato
+  perceptual_hash TEXT CHECK (perceptual_hash ~ '^[0-9a-f]{16}$'),
   ai_tags      TEXT[] NOT NULL DEFAULT '{}',
   src_system   source_system NOT NULL DEFAULT 'mbras_internal',
   trust_tier   SMALLINT NOT NULL DEFAULT 2 CHECK (trust_tier BETWEEN 1 AND 6),
@@ -849,6 +872,7 @@ CREATE INDEX idx_media_unit ON media_asset(unit_id);
 CREATE INDEX idx_media_property ON media_asset(property_id);
 CREATE INDEX idx_media_listing ON media_asset(listing_id);
 CREATE INDEX idx_media_checksum ON media_asset(checksum) WHERE checksum IS NOT NULL;
+CREATE INDEX idx_media_perceptual_hash ON media_asset(perceptual_hash) WHERE perceptual_hash IS NOT NULL;
 CREATE TRIGGER trg_media_touch BEFORE UPDATE ON media_asset FOR EACH ROW EXECUTE FUNCTION touch_row();
 
 -- =====================================================================
@@ -867,7 +891,10 @@ CREATE TABLE document (
   valid_until   DATE,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-  version       INTEGER NOT NULL DEFAULT 1
+  version       INTEGER NOT NULL DEFAULT 1,
+  -- Documento órfão (sem imóvel, unidade ou titular) não tem dono para
+  -- política de exposição nem para eliminação LGPD.
+  CONSTRAINT document_has_subject CHECK (num_nonnulls(property_id, unit_id, owner_id) >= 1)
 );
 CREATE TRIGGER trg_document_touch BEFORE UPDATE ON document FOR EACH ROW EXECUTE FUNCTION touch_row();
 
@@ -950,7 +977,10 @@ CREATE TABLE offer (
 CREATE TABLE data_subject_request (
   id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id     UUID NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
+  -- A eliminação física do titular anula party_id; subject_ref_hash (mesmo
+  -- esquema de sharing_event.subject_ref_hash) preserva a prova do pedido.
   party_id      UUID REFERENCES party(id) ON DELETE SET NULL,
+  subject_ref_hash TEXT CHECK (subject_ref_hash <> ''),
   request_type  dsar_request_type NOT NULL,
   status        dsar_status NOT NULL DEFAULT 'received',
   requested_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -972,6 +1002,7 @@ CREATE TABLE data_subject_request (
 );
 CREATE INDEX idx_dsr_tenant ON data_subject_request(tenant_id);
 CREATE INDEX idx_dsr_party ON data_subject_request(party_id);
+CREATE INDEX idx_dsr_subject ON data_subject_request(tenant_id, subject_ref_hash) WHERE subject_ref_hash IS NOT NULL;
 CREATE INDEX idx_dsr_status ON data_subject_request(status);
 CREATE TRIGGER trg_dsr_touch BEFORE UPDATE ON data_subject_request FOR EACH ROW EXECUTE FUNCTION touch_row();
 
@@ -1243,7 +1274,8 @@ CREATE TABLE sharing_event (
     AND array_position(shared_fields, NULL::text) IS NULL
   ),
   record_count    INTEGER NOT NULL CHECK (record_count >= 0),
-  payload_digest  TEXT NOT NULL CHECK (payload_digest <> ''),
+  -- sha256: + 4..64 hex minúsculos (mesmo pattern do contrato).
+  payload_digest  TEXT NOT NULL CHECK (payload_digest ~ '^sha256:[0-9a-f]{4,64}$'),
   status          sharing_event_status NOT NULL,
   direction       sharing_direction NOT NULL DEFAULT 'hub_to_spoke',
   subject_ref_hash TEXT CHECK (subject_ref_hash <> ''),
@@ -1260,12 +1292,16 @@ CREATE INDEX idx_sharing_event_subject ON sharing_event(tenant_id, subject_ref_h
 CREATE INDEX idx_sharing_event_partner ON sharing_event(partner_relationship_id, occurred_at DESC);
 CREATE INDEX idx_sharing_event_purpose ON sharing_event(processing_purpose_id, occurred_at DESC);
 
+-- Guarda genérica de trilhas append-only: usada por linha (UPDATE/DELETE) e
+-- por comando (TRUNCATE, que não dispara gatilhos de linha). Também protege
+-- audit_log, price_history e status_history (ver "Trilhas de histórico").
 CREATE OR REPLACE FUNCTION reject_append_only_change() RETURNS trigger AS $$
 BEGIN
   RAISE EXCEPTION '% is append-only; % is not permitted', TG_TABLE_NAME, TG_OP;
 END;
 $$ LANGUAGE plpgsql;
 CREATE TRIGGER trg_sharing_event_append_only BEFORE UPDATE OR DELETE ON sharing_event FOR EACH ROW EXECUTE FUNCTION reject_append_only_change();
+CREATE TRIGGER trg_sharing_event_no_truncate BEFORE TRUNCATE ON sharing_event FOR EACH STATEMENT EXECUTE FUNCTION reject_append_only_change();
 
 -- Default-deny no banco: o ledger só aceita eventos com lastro.
 --   * sempre: parceiro, finalidade, avaliação e allowlist pertencem ao mesmo
@@ -1396,29 +1432,40 @@ CREATE TABLE dsar_propagation (
 CREATE INDEX idx_dsar_propagation_due ON dsar_propagation(status, due_at);
 CREATE TRIGGER trg_dsar_propagation_touch BEFORE UPDATE ON dsar_propagation FOR EACH ROW EXECUTE FUNCTION touch_row();
 
+-- Contrato AutomatedDecisionRecord: sole_automated -> solely_automated,
+-- decided_at -> occurred_at. reason_codes, materially_affects_subject,
+-- review_available, review_requested_at, reviewed_by e final_outcome são
+-- colunas de armazenamento (anuláveis ou com DEFAULT), então todo payload
+-- válido do contrato é persistível.
 CREATE TABLE automated_decision (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id       UUID NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
   processing_purpose_id UUID NOT NULL REFERENCES processing_purpose(id) ON DELETE RESTRICT,
   legal_basis_assessment_id UUID NOT NULL REFERENCES legal_basis_assessment(id) ON DELETE RESTRICT,
-  subject_ref_hash TEXT NOT NULL CHECK (subject_ref_hash <> ''),
-  model_ref       TEXT NOT NULL,
-  model_version   TEXT NOT NULL,
+  -- Opcional no contrato; obrigatório quando a decisão afeta materialmente o titular.
+  subject_ref_hash TEXT CHECK (subject_ref_hash <> ''),
+  model_ref       TEXT NOT NULL CHECK (model_ref <> ''),
+  model_version   TEXT NOT NULL CHECK (model_version <> ''),
+  input_categories TEXT[] NOT NULL DEFAULT '{}',
   outcome         automated_decision_outcome NOT NULL,
   reason_codes    TEXT[] NOT NULL DEFAULT '{}',
   solely_automated BOOLEAN NOT NULL DEFAULT true,
   materially_affects_subject BOOLEAN NOT NULL DEFAULT false,
   review_available BOOLEAN NOT NULL DEFAULT true,
   review_status   automated_review_status NOT NULL DEFAULT 'not_requested',
+  review_request_ref TEXT,
+  explanation_ref TEXT,
   review_requested_at TIMESTAMPTZ,
   reviewed_by     UUID REFERENCES "user"(id) ON DELETE SET NULL,
   reviewed_at     TIMESTAMPTZ,
   final_outcome   automated_decision_outcome,
   occurred_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
   CHECK (NOT (solely_automated AND materially_affects_subject) OR review_available),
+  CONSTRAINT automated_decision_material_subject
+    CHECK (NOT materially_affects_subject OR subject_ref_hash IS NOT NULL),
   CHECK (reviewed_at IS NULL OR reviewed_by IS NOT NULL)
 );
-CREATE INDEX idx_automated_decision_subject ON automated_decision(tenant_id, subject_ref_hash, occurred_at DESC);
+CREATE INDEX idx_automated_decision_subject ON automated_decision(tenant_id, subject_ref_hash, occurred_at DESC) WHERE subject_ref_hash IS NOT NULL;
 CREATE INDEX idx_automated_decision_review ON automated_decision(review_requested_at) WHERE reviewed_at IS NULL;
 
 -- assessed_by/assessed_at registram o responsável pela qualificação;
@@ -1472,10 +1519,15 @@ CREATE INDEX idx_comparable_property ON comparable_property(property_id);
 
 -- =====================================================================
 -- Trilhas de histórico
+--
+-- price_history e status_history são preenchidas pelo trigger
+-- trg_property_history (abaixo), não pelos escritores. As duas tabelas e
+-- audit_log são append-only. Por isso a FK para property é RESTRICT: um
+-- imóvel com trilha é arquivado (record_state = 'archived'), não apagado.
 -- =====================================================================
 CREATE TABLE price_history (
   id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  property_id   UUID NOT NULL REFERENCES property(id) ON DELETE CASCADE,
+  property_id   UUID NOT NULL REFERENCES property(id) ON DELETE RESTRICT,
   old_amount    money_amount,
   new_amount    money_amount,
   currency      currency NOT NULL DEFAULT 'BRL',
@@ -1489,7 +1541,7 @@ CREATE INDEX idx_price_hist_property ON price_history(property_id, changed_at DE
 
 CREATE TABLE status_history (
   id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  property_id   UUID NOT NULL REFERENCES property(id) ON DELETE CASCADE,
+  property_id   UUID NOT NULL REFERENCES property(id) ON DELETE RESTRICT,
   old_status    property_status,
   new_status    property_status,
   changed_by    TEXT,
@@ -1498,6 +1550,39 @@ CREATE TABLE status_history (
   changed_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX idx_status_hist_property ON status_history(property_id, changed_at DESC);
+
+-- Histórico automático: toda mudança efetiva de preço pedido ou de status
+-- gera uma linha, independentemente do escritor. changed_by vem de
+-- property.updated_by; reason vem da configuração de sessão opcional
+-- pibras.change_reason (SET LOCAL pibras.change_reason = '...').
+CREATE OR REPLACE FUNCTION record_property_history() RETURNS trigger AS $$
+DECLARE
+  v_reason TEXT := NULLIF(current_setting('pibras.change_reason', true), '');
+BEGIN
+  IF NEW.asking_price_amount IS DISTINCT FROM OLD.asking_price_amount THEN
+    INSERT INTO price_history (property_id, old_amount, new_amount, currency,
+                               changed_by, source_system, trust_tier, reason)
+    VALUES (NEW.id, OLD.asking_price_amount, NEW.asking_price_amount,
+            COALESCE(NEW.asking_price_currency, OLD.asking_price_currency, 'BRL'),
+            NEW.updated_by, NEW.src_system, NEW.trust_tier, v_reason);
+  END IF;
+  IF NEW.property_status IS DISTINCT FROM OLD.property_status THEN
+    INSERT INTO status_history (property_id, old_status, new_status,
+                                changed_by, source_system, reason)
+    VALUES (NEW.id, OLD.property_status, NEW.property_status,
+            NEW.updated_by, NEW.src_system, v_reason);
+  END IF;
+  RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER trg_property_history
+  AFTER UPDATE OF asking_price_amount, property_status ON property
+  FOR EACH ROW EXECUTE FUNCTION record_property_history();
+
+CREATE TRIGGER trg_price_history_append_only BEFORE UPDATE OR DELETE ON price_history FOR EACH ROW EXECUTE FUNCTION reject_append_only_change();
+CREATE TRIGGER trg_price_history_no_truncate BEFORE TRUNCATE ON price_history FOR EACH STATEMENT EXECUTE FUNCTION reject_append_only_change();
+CREATE TRIGGER trg_status_history_append_only BEFORE UPDATE OR DELETE ON status_history FOR EACH ROW EXECUTE FUNCTION reject_append_only_change();
+CREATE TRIGGER trg_status_history_no_truncate BEFORE TRUNCATE ON status_history FOR EACH STATEMENT EXECUTE FUNCTION reject_append_only_change();
 
 -- =====================================================================
 -- audit_log genérico (toda entidade, mudança campo a campo)
@@ -1517,6 +1602,8 @@ CREATE TABLE audit_log (
   occurred_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX idx_audit_entity ON audit_log(entity_type, entity_id, occurred_at DESC);
+CREATE TRIGGER trg_audit_log_append_only BEFORE UPDATE OR DELETE ON audit_log FOR EACH ROW EXECUTE FUNCTION reject_append_only_change();
+CREATE TRIGGER trg_audit_log_no_truncate BEFORE TRUNCATE ON audit_log FOR EACH STATEMENT EXECUTE FUNCTION reject_append_only_change();
 
 -- =====================================================================
 -- Governança de ingestão: registro bruto + mudanças pendentes / conflitos
@@ -1682,7 +1769,9 @@ SELECT
   CASE WHEN l.address_display = 'hidden' OR l.address_display = 'approximate'
        THEN NULL ELSE b.name END AS building_name,
   b.amenities,
-  GREATEST(p.updated_at, u.updated_at, b.updated_at, l.updated_at) AS updated_at
+  -- Só o carimbo do listing público: edições internas de property, unit ou
+  -- building (ex.: min_accepted_price, matrícula) não vazam pela data.
+  l.updated_at AS updated_at
 FROM property p
 JOIN unit u ON u.id = p.unit_id
 LEFT JOIN building b ON b.id = COALESCE(p.building_id, u.building_id)
@@ -1712,5 +1801,35 @@ WHERE p.published = true
 
 COMMENT ON VIEW property_public IS
   'Limite público minimizado. Exige listing público explícito em canal público ativo; sem matrícula, coordenadas exatas, PII ou scores internos; building_name só com address_display = full. A política contextual ainda deve ser avaliada pelo policy engine.';
+
+-- security_barrier impede que predicados do chamador (ex.: funções com efeito
+-- colateral num WHERE) sejam avaliados antes dos filtros da view e enxerguem
+-- linhas não públicas. Aplicado por ALTER para manter a definição acima
+-- estável para os validadores estáticos.
+ALTER VIEW property_public SET (security_barrier = true);
+
+-- =====================================================================
+-- Papéis e privilégios: superfície pública mínima
+--
+-- pibras_public_reader é o único papel de leitura pública previsto pelo
+-- padrão: SELECT apenas em property_public (a view roda com os privilégios
+-- do dono, então o papel não precisa e não recebe acesso às tabelas base).
+-- O bloco é idempotente: papéis são globais ao cluster e sobrevivem a
+-- reaplicações do DDL em outros bancos.
+-- =====================================================================
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'pibras_public_reader') THEN
+    CREATE ROLE pibras_public_reader NOLOGIN;
+  END IF;
+END
+$$;
+
+REVOKE ALL ON TABLE owner, party, property, unit, property_full, sharing_event,
+  audit_log, data_subject_request FROM PUBLIC;
+REVOKE ALL ON TABLE owner, party, property, unit, property_full, sharing_event,
+  audit_log, data_subject_request FROM pibras_public_reader;
+GRANT USAGE ON SCHEMA mbras TO pibras_public_reader;
+GRANT SELECT ON mbras.property_public TO pibras_public_reader;
 
 COMMIT;

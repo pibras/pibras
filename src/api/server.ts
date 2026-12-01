@@ -9,14 +9,18 @@ import {
   UnitMatcher,
   SurvivorshipArbitrator,
   ExposurePolicyEvaluator,
-  TwentyCRMSync,
   PortalXMLGenerator,
+  FeedDispatcher,
+  resolveSourceTrustTier,
   type RawIngestionPayload,
   type KenloRawPayload,
   type UnitMatchCandidate,
   type ApprovalRecord,
   type FeedItemInput,
-} from "../index.ts";
+  type ListingDisplayInput,
+  type SharingGovernance,
+} from "../core.ts";
+import { TwentyCRMSync } from "../distribution/twenty-crm-sync.ts";
 import {
   ChannelType as ChannelTypeSchema,
   ExposureLevel as ExposureLevelSchema,
@@ -32,6 +36,8 @@ export interface ServerOptions {
   host?: string | undefined;
 }
 
+/** Versão do padrão servida em `/health` (mesma de `package.json` e `openapi.yaml`). */
+export const API_VERSION = "0.2.0";
 /** Limite rígido do corpo JSON (1 MiB). Acima disso a resposta é 413. */
 export const MAX_JSON_BODY_BYTES = 1_048_576;
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -261,9 +267,67 @@ function optionalApprovalRecord(value: unknown, name: string): ApprovalRecord | 
   };
 }
 
+function optionalBoolean(value: unknown, name: string): boolean | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "boolean") throw badRequest(`${name} must be a boolean`);
+  return value;
+}
+
+const PRICE_DISPLAYS = ["visible", "on_request", "hidden"] as const;
+const ADDRESS_DISPLAYS = ["full", "approximate", "hidden"] as const;
+
+/** Exibição do Listing: enums fechados, valor desconhecido vira 400 (nunca "visível" por omissão). */
+function optionalListing(value: unknown, name: string): ListingDisplayInput | null {
+  const listing = optionalObject(value, name);
+  if (!listing) return null;
+  const pick = <T extends string>(key: string, allowed: readonly T[]): T | undefined =>
+    listing[key] === undefined || listing[key] === null ? undefined : requireEnum(listing[key], allowed, `${name}.${key}`);
+  return {
+    price_display: pick("price_display", PRICE_DISPLAYS),
+    address_display: pick("address_display", ADDRESS_DISPLAYS),
+    exposure_level: pick("exposure_level", ExposureLevelSchema.options),
+  };
+}
+
+const GOVERNANCE_ID_FIELDS = [
+  "tenant_id", "partner_relationship_id", "processing_purpose_id", "legal_basis_assessment_id", "field_allowlist_id",
+] as const;
+
+/** Referências LGPD do compartilhamento; com elas o feed passa pelo FeedDispatcher. */
+function optionalGovernance(value: unknown, name: string): SharingGovernance | null {
+  const governance = optionalObject(value, name);
+  if (!governance) return null;
+  const version = governance["field_allowlist_version"];
+  if (typeof version !== "number" || !Number.isInteger(version) || version < 1) {
+    throw badRequest(`${name}.field_allowlist_version must be a positive integer`);
+  }
+  const ids = Object.fromEntries(
+    GOVERNANCE_ID_FIELDS.map((key) => [key, requireNonEmptyString(governance[key], `${name}.${key}`)]),
+  ) as Record<(typeof GOVERNANCE_ID_FIELDS)[number], string>;
+  return {
+    ...ids,
+    field_allowlist_version: version,
+    allowed_fields: requireArray(governance["allowed_fields"], `${name}.allowed_fields`, MAX_POLICY_RULES).map((field, index) =>
+      requireNonEmptyString(field, `${name}.allowed_fields[${index}]`),
+    ),
+    correlation_id: optionalString(governance["correlation_id"], `${name}.correlation_id`) ?? undefined,
+    delivery_confirmed: optionalBoolean(governance["delivery_confirmed"], `${name}.delivery_confirmed`),
+  };
+}
+
+/** Entidade canônica persistida: `id` e `provenance.trust_tier` válidos (o arbitrador lê ambos). */
+function optionalCanonicalEntity(value: unknown, name: string): Record<string, unknown> | null {
+  const entity = optionalObject(value, name);
+  if (!entity) return null;
+  requireEntity(entity, name);
+  const provenance = requireObject(entity["provenance"], `${name}.provenance`);
+  requireTrustTier(provenance["trust_tier"], `${name}.provenance.trust_tier`);
+  return entity;
+}
+
 /**
- * O gerador de feed interpola estes campos no XML sem escape; aceitar texto
- * aqui permitiria injetar elementos (`"</LivingArea><X>"`) no feed do portal.
+ * Contagens e áreas da unidade fazem parte do contrato numérico do padrão;
+ * texto aqui é entrada inválida (400), não algo a ser escapado no feed.
  */
 const NUMERIC_UNIT_FIELDS = [
   "usable_area_m2", "total_area_m2", "lot_area_m2", "bedrooms", "suites", "bathrooms", "parking_spaces", "floor",
@@ -288,6 +352,7 @@ function validateFeedItem(value: unknown, name: string): FeedItemInput {
     media_assets: optionalObjectArray(item["media_assets"], `${name}.media_assets`) as MediaAsset[] | undefined,
     policy: requirePolicy(item["policy"], `${name}.policy`),
     approval_record: optionalApprovalRecord(item["approval_record"], `${name}.approval_record`),
+    listing: optionalListing(item["listing"], `${name}.listing`),
   };
 }
 
@@ -352,19 +417,39 @@ async function handleDedupeMatch(req: IncomingMessage, res: ServerResponse): Pro
   sendJson(res, 200, { success: true, data: UnitMatcher.match(incoming, inventory) });
 }
 
+/**
+ * O tier de confiança vem da fonte (`resolveSourceTrustTier`), nunca do
+ * chamador: um tier declarado mais confiável que o da fonte é escalada (400);
+ * um divergente menos confiável é ignorado.
+ */
+function incomingTrustTier(body: Record<string, unknown>, source: (typeof SourceSystemSchema.options)[number]): TrustTier {
+  const derived = resolveSourceTrustTier(source);
+  const claimed = body["incoming_trust_tier"];
+  if (claimed !== undefined && claimed !== null && requireTrustTier(claimed, "incoming_trust_tier") < derived) {
+    throw badRequest(`incoming_trust_tier cannot exceed the authority of source '${source}' (tier ${derived})`);
+  }
+  return derived;
+}
+
 async function handleArbitrate(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const body = await readObjectBody(req);
+  const currentData = optionalObject(body["current_data"], "current_data");
+  if (currentData && Object.keys(currentData).length === 0) throw badRequest("current_data must not be empty");
   const currentTier = body["current_trust_tier"];
+  if (currentData && (currentTier === undefined || currentTier === null)) {
+    throw badRequest("current_trust_tier is required with current_data");
+  }
+  const source = requireEnum(body["incoming_source"], SourceSystemSchema.options, "incoming_source");
   // A matriz de autoridade nunca vem do chamador: aceitá-la permitiria que o
   // próprio cliente decidisse quem pode sobrescrever campos protegidos.
   const result = SurvivorshipArbitrator.arbitrate({
     entity_type: requireEnum(body["entity_type"], ARBITRATION_ENTITY_TYPES, "entity_type"),
     entity_id: optionalString(body["entity_id"], "entity_id") ?? null,
-    current_data: optionalObject(body["current_data"], "current_data"),
+    current_data: currentData,
     current_trust_tier: currentTier === undefined || currentTier === null ? null : requireTrustTier(currentTier, "current_trust_tier"),
     incoming_data: requireNonEmptyObject(body["incoming_data"], "incoming_data"),
-    incoming_source: requireEnum(body["incoming_source"], SourceSystemSchema.options, "incoming_source"),
-    incoming_trust_tier: requireTrustTier(body["incoming_trust_tier"], "incoming_trust_tier"),
+    incoming_source: source,
+    incoming_trust_tier: incomingTrustTier(body, source),
     ingestion_record_id: optionalString(body["ingestion_record_id"], "ingestion_record_id"),
   });
   sendJson(res, 200, { success: true, data: result });
@@ -383,6 +468,7 @@ async function handlePolicyProject(req: IncomingMessage, res: ServerResponse): P
       channel_type: requireEnum(body["channel_type"], ChannelTypeSchema.options, "channel_type"),
       caller_role: requireNonEmptyString(body["caller_role"], "caller_role"),
     },
+    listing: optionalListing(body["listing"], "listing"),
   });
   sendJson(res, 200, { success: true, data: projection });
 }
@@ -392,18 +478,49 @@ async function handleCrmInbound(req: IncomingMessage, res: ServerResponse): Prom
   type TwentyPayload = Parameters<typeof TwentyCRMSync.fromTwentyCRM>[0]["twentyPayload"];
   const result = TwentyCRMSync.fromTwentyCRM({
     twentyPayload: requireNonEmptyObject(body["payload"], "payload") as unknown as TwentyPayload,
-    currentProperty: optionalObject(body["currentProperty"], "currentProperty") as unknown as Property | null,
-    currentUnit: optionalObject(body["currentUnit"], "currentUnit") as unknown as Unit | null,
+    currentProperty: optionalCanonicalEntity(body["currentProperty"], "currentProperty") as unknown as Property | null,
+    currentUnit: optionalCanonicalEntity(body["currentUnit"], "currentUnit") as unknown as Unit | null,
   });
   sendJson(res, 200, { success: true, data: result });
 }
 
+/**
+ * Feed de portal. `require_published` é ligado por padrão (rascunhos não saem);
+ * com `governance`, o lote passa pelo FeedDispatcher e a resposta é JSON com o
+ * XML e o SharingEvent do ledger.
+ */
 async function handleFeedsPortal(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const body = await readObjectBody(req);
   const items = requireArray(body["items"], "items", MAX_FEED_ITEMS).map((item, index) => validateFeedItem(item, `items[${index}]`));
   const format = body["format"] === undefined ? "pibras" : requireEnum(body["format"], FEED_FORMATS, "format");
-  const xml = format === "zap" ? PortalXMLGenerator.generateZapXml(items) : PortalXMLGenerator.generatePibrasXml(items);
-  sendXml(res, 200, xml);
+  const requirePublished = optionalBoolean(body["require_published"], "require_published") ?? true;
+  const governance = optionalGovernance(body["governance"], "governance");
+  if (!governance) {
+    const options = { require_published: requirePublished };
+    const xml = format === "zap"
+      ? PortalXMLGenerator.generateZapXml(items, "portal", "portal_feed", options)
+      : PortalXMLGenerator.generatePibrasXml(items, "portal", "portal_feed", options);
+    sendXml(res, 200, xml);
+    return;
+  }
+  const dispatched = FeedDispatcher.dispatch({
+    ...governance,
+    channel_type: "portal",
+    caller_role: "portal_feed",
+    items,
+    require_published: requirePublished,
+    format,
+  });
+  sendJson(res, 200, {
+    success: true,
+    data: {
+      format,
+      xml: dispatched.payload,
+      record_count: dispatched.record_count,
+      sharing_event: dispatched.sharing_event,
+      skipped: dispatched.skipped,
+    },
+  });
 }
 
 type RouteHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
@@ -434,15 +551,30 @@ function safePathname(rawUrl: string | undefined): string {
   }
 }
 
+/**
+ * Erros de entrada conhecidos viram 4xx. `XmlInputError` (mapper ZAP) carrega
+ * só limites internos na mensagem: tamanho vira 413, estrutura vira 400.
+ */
+function toHttpError(error: unknown): HttpError | null {
+  if (error instanceof HttpError) return error;
+  if (error instanceof Error && error.name === "XmlInputError") {
+    return /byte limit/i.test(error.message)
+      ? new HttpError(413, "XML_TOO_LARGE", error.message.slice(0, 200))
+      : new HttpError(400, "INVALID_XML", error.message.slice(0, 200));
+  }
+  return null;
+}
+
 function sendError(res: ServerResponse, error: unknown, method: string, pathname: string): void {
   if (res.headersSent) {
     res.destroy();
     return;
   }
-  if (error instanceof HttpError) {
+  const known = toHttpError(error);
+  if (known) {
     // 413: o restante do corpo não será lido; fechar evita reaproveitar a conexão.
-    if (error.status === 413) res.setHeader("Connection", "close");
-    sendJson(res, error.status, { success: false, error: error.message, code: error.code });
+    if (known.status === 413) res.setHeader("Connection", "close");
+    sendJson(res, known.status, { success: false, error: known.message, code: known.code });
     return;
   }
   const errorId = randomUUID();
@@ -480,7 +612,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
 
     if (pathname === "/health" && method === "GET") {
-      sendJson(res, 200, { status: "ok", version: "0.1.0", timestamp: new Date().toISOString() });
+      sendJson(res, 200, { status: "ok", version: API_VERSION, timestamp: new Date().toISOString() });
       return;
     }
 

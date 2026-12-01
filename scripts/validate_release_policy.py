@@ -9,7 +9,8 @@ Repository files (schema, licences, provenance) are always resolved relative to
 the repository root, independent of the current working directory.
 
 Checks:
-  1. JSON Schema (cumulative phase gates: final ⊇ rc ⊇ legal ⊇ rfc ⊇ identity).
+  1. JSON Schema (cumulative phase gates: final ⊇ rc ⊇ legal ⊇ rfc ⊇ identity),
+     with format assertions on (approval dates must be real calendar dates).
   2. rfc approvals carry an approver and an immutable review_reference.
   3. From phase legal_approved onwards, LICENSE-CODE, LICENSE-DOCS and the
      licence texts under licenses/ match the SHA-256 recorded in
@@ -57,7 +58,11 @@ def schema_errors(document: object) -> list[str]:
     if jsonschema is None:
         raise SystemExit("jsonschema required: uv sync --frozen && uv run --frozen python scripts/validate_release_policy.py")
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-    validator = jsonschema.Draft202012Validator(schema)
+    # Without a format checker, "format" is an annotation only and 2026-99-99
+    # would pass the approval date check.
+    validator = jsonschema.Draft202012Validator(
+        schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
+    )
     errors = sorted(validator.iter_errors(document), key=lambda e: [str(p) for p in e.path])
     return [f"{'/'.join(map(str, e.path)) or '<root>'}: {e.message}" for e in errors]
 

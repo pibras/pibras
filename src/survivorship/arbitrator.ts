@@ -48,20 +48,58 @@ export interface ArbitrationInput {
   incoming_trust_tier: TrustTier;
   ingestion_record_id?: string | null | undefined;
   field_authority_matrix?: FieldAuthorityRule[];
+  /**
+   * Quando a fonte observou os dados recebidos (ISO 8601). Com tier igual ao
+   * do valor atual, observação mais antiga NÃO sobrescreve dado mais recente.
+   */
+  incoming_observed_at?: string | null | undefined;
+  /** Última atualização do registro atual (ISO 8601). */
+  current_updated_at?: string | null | undefined;
+  /** Última atualização por campo; prevalece sobre current_updated_at. */
+  current_field_updated_at?: Record<string, string> | null | undefined;
 }
 
 export interface ArbitrationResult {
   action: "direct_apply" | "create_pending_change" | "mixed" | "noop";
   applied_data: Record<string, unknown>;
   pending_change: PendingChangeItem | null;
-  /** Campos bloqueados por never_overwrite (rastro auditável). */
+  /** Campos bloqueados por never_overwrite ou por nome perigoso (rastro auditável). */
   blocked_fields: string[];
   /** Campos ignorados (null de fonte não autoritativa). */
   ignored_fields: string[];
+  /** Campos descartados por serem observação mais antiga com tier igual. */
+  stale_fields: string[];
   reasons: string[];
 }
 
 const MAX_COMPARE_DEPTH = 64;
+
+/** Chaves que alteram o protótipo quando atribuídas: nunca são aplicadas. */
+const DANGEROUS_FIELD_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
+function parseInstant(value: unknown): number | null {
+  if (typeof value !== "string" || value.length === 0) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** Tier próprio do campo; ignora membros herdados ("toString") e valores não numéricos. */
+function ownFieldTier(tiers: Record<string, TrustTier> | null | undefined, key: string): TrustTier | undefined {
+  if (!tiers || !Object.hasOwn(tiers, key)) return undefined;
+  const tier = tiers[key];
+  return typeof tier === "number" && Number.isInteger(tier) ? tier : undefined;
+}
+
+/** Cópia sem chaves perigosas; devolve também as chaves removidas. */
+function withoutDangerousKeys(data: Record<string, unknown> | null | undefined): { data: Record<string, unknown>; rejected: string[] } {
+  const clean: Record<string, unknown> = {};
+  const rejected: string[] = [];
+  for (const [key, val] of Object.entries(data ?? {})) {
+    if (DANGEROUS_FIELD_KEYS.has(key)) rejected.push(key);
+    else clean[key] = val;
+  }
+  return { data: clean, rejected };
+}
 
 /**
  * Igualdade estrutural profunda, independente da ordem das chaves.
@@ -87,7 +125,7 @@ function structurallyEqual(a: unknown, b: unknown, depth = 0): boolean {
 }
 
 interface FieldDecision {
-  outcome: "direct" | "pending" | "blocked" | "ignored";
+  outcome: "direct" | "pending" | "blocked" | "ignored" | "stale";
   fallback: ReviewFallbackAction;
   reason: string;
 }
@@ -102,16 +140,21 @@ export class SurvivorshipArbitrator {
    */
   public static arbitrate(input: ArbitrationInput): ArbitrationResult {
     const now = new Date().toISOString();
+    // Chaves "__proto__"/"constructor"/"prototype" nunca entram no merge:
+    // atribuí-las trocava o protótipo do resultado e descartava o valor em silêncio.
+    const incoming = withoutDangerousKeys(input.incoming_data);
+    const dangerousReasons = incoming.rejected.map((key) => `Field '${key}': BLOCKED. Dangerous key name is never applied.`);
 
     // 1. Novo registro: se não há registro atual, aceita diretamente
     if (!input.current_data || !input.entity_id) {
       return {
         action: "direct_apply",
-        applied_data: input.incoming_data,
+        applied_data: incoming.data,
         pending_change: null,
-        blocked_fields: [],
+        blocked_fields: incoming.rejected,
         ignored_fields: [],
-        reasons: ["New entity creation: directly applying incoming payload"],
+        stale_fields: [],
+        reasons: ["New entity creation: directly applying incoming payload", ...dangerousReasons],
       };
     }
 
@@ -119,7 +162,7 @@ export class SurvivorshipArbitrator {
 
     // 2. Identificar campos com divergência (diff estrutural)
     const diffs: Array<[string, unknown]> = [];
-    for (const [key, val] of Object.entries(input.incoming_data ?? {})) {
+    for (const [key, val] of Object.entries(incoming.data)) {
       if (val !== undefined && !structurallyEqual(val, currentData[key])) diffs.push([key, val]);
     }
 
@@ -128,9 +171,10 @@ export class SurvivorshipArbitrator {
         action: "noop",
         applied_data: currentData,
         pending_change: null,
-        blocked_fields: [],
+        blocked_fields: incoming.rejected,
         ignored_fields: [],
-        reasons: ["No field differences detected"],
+        stale_fields: [],
+        reasons: ["No field differences detected", ...dangerousReasons],
       };
     }
 
@@ -138,9 +182,10 @@ export class SurvivorshipArbitrator {
     const directFields: Record<string, unknown> = {};
     const pendingFields: Record<string, unknown> = {};
     const fieldFallbacks: Record<string, ReviewFallbackAction> = {};
-    const blockedFields: string[] = [];
+    const blockedFields: string[] = [...incoming.rejected];
     const ignoredFields: string[] = [];
-    const reasons: string[] = [];
+    const staleFields: string[] = [];
+    const reasons: string[] = [...dangerousReasons];
 
     for (const [key, val] of diffs) {
       const decision = SurvivorshipArbitrator.decideField(input, key, val);
@@ -150,6 +195,7 @@ export class SurvivorshipArbitrator {
         pendingFields[key] = val;
         fieldFallbacks[key] = decision.fallback;
       } else if (decision.outcome === "blocked") blockedFields.push(key);
+      else if (decision.outcome === "stale") staleFields.push(key);
       else ignoredFields.push(key);
     }
 
@@ -182,7 +228,7 @@ export class SurvivorshipArbitrator {
     }
 
     const updatedData = { ...currentData, ...directFields };
-    const common = { blocked_fields: blockedFields, ignored_fields: ignoredFields, reasons };
+    const common = { blocked_fields: blockedFields, ignored_fields: ignoredFields, stale_fields: staleFields, reasons };
 
     if (hasDirectFields && hasPendingFields) {
       return { action: "mixed", applied_data: updatedData, pending_change: pendingChange, ...common };
@@ -196,13 +242,25 @@ export class SurvivorshipArbitrator {
     return { action: "noop", applied_data: currentData, pending_change: null, ...common };
   }
 
+  /**
+   * Decisão por autoridade e tier; uma escrita direta ainda passa pelo teste
+   * de recência (R4-05/R4-14): com tier igual ao do valor atual, observação
+   * mais antiga nunca sobrescreve dado mais recente.
+   */
   private static decideField(input: ArbitrationInput, key: string, val: unknown): FieldDecision {
+    const decision = SurvivorshipArbitrator.decideByAuthority(input, key, val);
+    if (decision.outcome !== "direct") return decision;
+    const currentTier = ownFieldTier(input.current_field_tiers, key) ?? input.current_trust_tier ?? undefined;
+    return SurvivorshipArbitrator.staleObservation(input, key, input.incoming_trust_tier, currentTier) ?? decision;
+  }
+
+  private static decideByAuthority(input: ArbitrationInput, key: string, val: unknown): FieldDecision {
     const matrix = input.field_authority_matrix ?? DEFAULT_AUTHORITY_MATRIX;
     const rule = resolveFieldAuthority(matrix, input.entity_type, key);
     const source = input.incoming_source;
     const incomingTier = input.incoming_trust_tier;
     const recordTier = input.current_trust_tier ?? TRUST_TIERS.spreadsheet_import;
-    const fieldTier = input.current_field_tiers?.[key];
+    const fieldTier = ownFieldTier(input.current_field_tiers, key);
 
     if (!rule) {
       // Sem regra: precedência por tier (do campo, se conhecido; senão do registro).
@@ -239,6 +297,31 @@ export class SurvivorshipArbitrator {
       return { outcome: "ignored", fallback: rule.fallback_action, reason: `Field '${key}': null from non-authoritative source '${source}' ignored; curated value kept.` };
     }
     return { outcome: "pending", fallback: rule.fallback_action, reason: `Field '${key}': routed to ${rule.fallback_action}. Source '${source}' lacks authority (authority_systems: [${rule.authority_systems.join(", ")}]).` };
+  }
+
+  /**
+   * Devolve a decisão "stale" quando o tier recebido é igual ao do valor
+   * atual e a observação recebida é anterior à última atualização do campo
+   * (ou do registro). Sem os dois instantes válidos, não há comparação.
+   */
+  private static staleObservation(
+    input: ArbitrationInput,
+    key: string,
+    incomingTier: TrustTier,
+    currentTier: TrustTier | undefined,
+  ): FieldDecision | null {
+    if (currentTier === undefined || incomingTier !== currentTier) return null;
+    const observedAt = parseInstant(input.incoming_observed_at);
+    const fieldUpdatedAt = input.current_field_updated_at && Object.hasOwn(input.current_field_updated_at, key)
+      ? input.current_field_updated_at[key]
+      : undefined;
+    const currentAt = parseInstant(fieldUpdatedAt) ?? parseInstant(input.current_updated_at);
+    if (observedAt === null || currentAt === null || observedAt >= currentAt) return null;
+    return {
+      outcome: "stale",
+      fallback: "pending_change",
+      reason: `Field '${key}': stale observation (${new Date(observedAt).toISOString()} < ${new Date(currentAt).toISOString()}) at equal trust tier ${incomingTier}; current value kept.`,
+    };
   }
 
   private static reviewFallback(rule: FieldAuthorityRule): ReviewFallbackAction {

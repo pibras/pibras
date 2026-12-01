@@ -19,11 +19,18 @@ the layers actually agree:
   DEEP-ENT  every core and v0.2 governance entity exists in all three layers,
             and every schema object is mapped to storage or explicitly embedded;
   DEEP-TS   Zod object fields, requiredness, nullability, strictness and enum
-            references match the JSON Schema for every entity;
-  DEEP-SQL  LGPD governance entities are persistible: every contract field has
-            a column, every column is in the contract, required <-> NOT NULL,
-            and SQL types are compatible; public views match their schema;
+            references match the JSON Schema for every entity, and every
+            schema object is found in the Zod module (no silent skip);
+  DEEP-SQL  LGPD governance entities plus AutomatedDecisionRecord,
+            DataSubjectRequest and RetentionPolicy are persistible column by
+            column: every contract field has a column, every column is in the
+            contract (or is a declared storage-only column that is nullable or
+            has a DEFAULT), required <-> NOT NULL, and SQL types are
+            compatible; public views match their schema;
   DEEP-PII  minimum x-pii coverage, and public projections expose no PII.
+
+The red side of every rule family is pinned by tests/contracts/test_deep_parity.py,
+which mutates a copy of the contracts and asserts the exact DEEP-* IDs.
 
 Usage:
     uv run scripts/check_deep_contract_parity.py [--root DIR] [--format text|json]
@@ -107,10 +114,30 @@ class FieldSpec:
     storage_only: frozenset[str] = frozenset({"version"})
     contract_only: frozenset[str] = frozenset()
     trigger_filled: frozenset[str] = frozenset()
+    # Storage-only join keys filled from the entity's own identity or parent
+    # (e.g. field_allowlist_version.allowlist_id); exempt from DEEP-SQL-007.
+    derived: frozenset[str] = frozenset()
 
 
-# LGPD governance entities must be persistible exactly as the API carries them.
+# Persisted LGPD entities must be storable exactly as the API carries them.
+# storage_only lists DDL columns with no contract field; they must be nullable
+# or carry a DEFAULT (DEEP-SQL-007), otherwise a valid payload cannot be stored.
 GOVERNANCE_FIELDS = {
+    "AutomatedDecisionRecord": FieldSpec(
+        ("automated_decision",),
+        renames={"sole_automated": "solely_automated", "decided_at": "occurred_at"},
+        # Art. 20 review bookkeeping kept in the DDL; promoting these columns to
+        # the contract is a normative change (RFC_PROCESS.md).
+        storage_only=frozenset({
+            "reason_codes", "materially_affects_subject", "review_available",
+            "review_requested_at", "reviewed_by", "final_outcome",
+        }),
+    ),
+    "DataSubjectRequest": FieldSpec(
+        ("data_subject_request",),
+        storage_only=frozenset({"version", "created_at", "updated_at"}),
+    ),
+    "RetentionPolicy": FieldSpec(("retention_policy",)),
     "ProcessingPurpose": FieldSpec(("processing_purpose",)),
     "LegalBasisAssessment": FieldSpec(("legal_basis_assessment",)),
     "PartnerRelationship": FieldSpec(("partner_relationship",)),
@@ -118,12 +145,15 @@ GOVERNANCE_FIELDS = {
     "DSARPropagation": FieldSpec(("dsar_propagation",)),
     "LegacyImportQualification": FieldSpec(("legacy_import_qualification",)),
     "FieldAllowlistItem": FieldSpec(
-        ("field_allowlist_item",), storage_only=frozenset({"allowlist_version_id"})
+        ("field_allowlist_item",),
+        storage_only=frozenset({"allowlist_version_id"}),
+        derived=frozenset({"allowlist_version_id"}),
     ),
     "FieldAllowlist": FieldSpec(
         ("field_allowlist", "field_allowlist_version"),
         renames={"version": "version_number"},
         storage_only=frozenset({"allowlist_id"}),
+        derived=frozenset({"allowlist_id"}),
         contract_only=frozenset({"items"}),
         trigger_filled=frozenset({"tenant_id"}),
     ),
@@ -233,7 +263,8 @@ def sql_tables(sql: str) -> dict[str, dict[str, Column]]:
 
 def sql_views(sql: str) -> dict[str, list[str]]:
     views: dict[str, list[str]] = {}
-    pattern = r"CREATE (?:MATERIALIZED )?VIEW (\w+) AS\s*SELECT(.*?)\nFROM\s"
+    # Tolerates view options, e.g. CREATE VIEW v WITH (security_barrier = true) AS.
+    pattern = r"CREATE (?:MATERIALIZED )?VIEW (\w+)(?:\s+WITH\s*\([^)]*\))?\s+AS\s*SELECT(.*?)\nFROM\s"
     for match in re.finditer(pattern, sql, re.DOTALL):
         names = []
         for expr in split_top_level(strip_sql_comments(match.group(2))):
@@ -457,6 +488,8 @@ def check_ts_parity(c: Contracts) -> list[Finding]:
     for entity, definition in sorted(schema_objects(c.defs).items()):
         block = objects.get(entity)
         if block is None:
+            # A parser miss must not turn into a silent green.
+            findings.append(Finding("DEEP-TS-009", f"schema object {entity} has no parseable z.object in {TYPES_PATH}"))
             continue
         props, fields = definition.get("properties", {}), block["fields"]
         for name in sorted(set(props) - set(fields)):
@@ -524,6 +557,9 @@ def check_sql_entity(entity: str, spec: FieldSpec, c: Contracts, tables: dict) -
     for column_name, col in sorted(columns.items()):
         if column_name not in mapped:
             findings.append(Finding("DEEP-SQL-002", f"{'+'.join(spec.tables)}.{column_name} is not part of contract {entity}"))
+            continue
+        if column_name in spec.storage_only - spec.derived and col.not_null and not col.has_default:
+            findings.append(Finding("DEEP-SQL-007", f"storage-only column {column_name} of {entity} is NOT NULL without DEFAULT; contract payloads cannot be persisted"))
             continue
         contract_name = next((k for k, v in contract_to_column.items() if v == column_name), None)
         silent_required = col.not_null and not col.has_default and column_name not in spec.trigger_filled

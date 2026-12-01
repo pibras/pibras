@@ -25,8 +25,13 @@ info:
     `src/api/server.ts` (`npm run serve`, `http://127.0.0.1:3000`). Não são
     normativas; documentam o que o código serve hoje e são conferidas contra o
     código por `scripts/validate_openapi.py`. Envelope `{success, data}` /
-    `{success: false, error}`; credencial ausente -> 401; credencial inválida
-    ou servidor sem `PIBRAS_API_TOKEN` -> 403; JSON inválido hoje resulta em 500.
+    `{success: false, error, code?, error_id?}`; credencial ausente -> 401;
+    credencial inválida ou servidor sem `PIBRAS_API_TOKEN` -> 403; corpo
+    ausente, JSON malformado ou campo inválido -> 400 (`code`: `EMPTY_BODY`,
+    `MALFORMED_JSON`, `BODY_READ_ERROR` ou `INVALID_REQUEST`); corpo acima de
+    1 MiB -> 413 (`code`: `PAYLOAD_TOO_LARGE`, conexão encerrada); falha
+    interna -> 500 com `error_id` para correlação com o log, sem detalhe do
+    erro.
 servers:
   - url: https://api.pibras.org/v0
     description: URL ilustrativa da superfície normativa.
@@ -313,10 +318,14 @@ paths:
       responses:
         "201":
           $ref: "#/components/responses/OperationalSuccessResponse"
+        "400":
+          $ref: "#/components/responses/OperationalBadRequestResponse"
         "401":
           $ref: "#/components/responses/OperationalUnauthorizedResponse"
         "403":
           $ref: "#/components/responses/OperationalForbiddenResponse"
+        "413":
+          $ref: "#/components/responses/OperationalPayloadTooLargeResponse"
         "500":
           $ref: "#/components/responses/OperationalErrorResponse"
   /api/v1/ingest/csv-row:
@@ -343,10 +352,14 @@ paths:
       responses:
         "201":
           $ref: "#/components/responses/OperationalSuccessResponse"
+        "400":
+          $ref: "#/components/responses/OperationalBadRequestResponse"
         "401":
           $ref: "#/components/responses/OperationalUnauthorizedResponse"
         "403":
           $ref: "#/components/responses/OperationalForbiddenResponse"
+        "413":
+          $ref: "#/components/responses/OperationalPayloadTooLargeResponse"
         "500":
           $ref: "#/components/responses/OperationalErrorResponse"
   /api/v1/ingest/kenlo:
@@ -368,10 +381,14 @@ paths:
       responses:
         "201":
           $ref: "#/components/responses/OperationalSuccessResponse"
+        "400":
+          $ref: "#/components/responses/OperationalBadRequestResponse"
         "401":
           $ref: "#/components/responses/OperationalUnauthorizedResponse"
         "403":
           $ref: "#/components/responses/OperationalForbiddenResponse"
+        "413":
+          $ref: "#/components/responses/OperationalPayloadTooLargeResponse"
         "500":
           $ref: "#/components/responses/OperationalErrorResponse"
   /api/v1/ingest/zap-xml:
@@ -398,10 +415,14 @@ paths:
       responses:
         "201":
           $ref: "#/components/responses/OperationalSuccessResponse"
+        "400":
+          $ref: "#/components/responses/OperationalBadRequestResponse"
         "401":
           $ref: "#/components/responses/OperationalUnauthorizedResponse"
         "403":
           $ref: "#/components/responses/OperationalForbiddenResponse"
+        "413":
+          $ref: "#/components/responses/OperationalPayloadTooLargeResponse"
         "500":
           $ref: "#/components/responses/OperationalErrorResponse"
   /api/v1/dedupe/match:
@@ -431,10 +452,14 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/OperationalSuccessResponse"
+        "400":
+          $ref: "#/components/responses/OperationalBadRequestResponse"
         "401":
           $ref: "#/components/responses/OperationalUnauthorizedResponse"
         "403":
           $ref: "#/components/responses/OperationalForbiddenResponse"
+        "413":
+          $ref: "#/components/responses/OperationalPayloadTooLargeResponse"
         "500":
           $ref: "#/components/responses/OperationalErrorResponse"
   /api/v1/survivorship/arbitrate:
@@ -469,10 +494,14 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/OperationalSuccessResponse"
+        "400":
+          $ref: "#/components/responses/OperationalBadRequestResponse"
         "401":
           $ref: "#/components/responses/OperationalUnauthorizedResponse"
         "403":
           $ref: "#/components/responses/OperationalForbiddenResponse"
+        "413":
+          $ref: "#/components/responses/OperationalPayloadTooLargeResponse"
         "500":
           $ref: "#/components/responses/OperationalErrorResponse"
   /api/v1/policy/project:
@@ -510,10 +539,14 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/OperationalSuccessResponse"
+        "400":
+          $ref: "#/components/responses/OperationalBadRequestResponse"
         "401":
           $ref: "#/components/responses/OperationalUnauthorizedResponse"
         "403":
           $ref: "#/components/responses/OperationalForbiddenResponse"
+        "413":
+          $ref: "#/components/responses/OperationalPayloadTooLargeResponse"
         "500":
           $ref: "#/components/responses/OperationalErrorResponse"
   /api/v1/crm/twenty/from:
@@ -547,10 +580,14 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/OperationalSuccessResponse"
+        "400":
+          $ref: "#/components/responses/OperationalBadRequestResponse"
         "401":
           $ref: "#/components/responses/OperationalUnauthorizedResponse"
         "403":
           $ref: "#/components/responses/OperationalForbiddenResponse"
+        "413":
+          $ref: "#/components/responses/OperationalPayloadTooLargeResponse"
         "500":
           $ref: "#/components/responses/OperationalErrorResponse"
   /api/v1/feeds/portal:
@@ -586,10 +623,14 @@ paths:
             application/xml:
               schema:
                 type: string
+        "400":
+          $ref: "#/components/responses/OperationalBadRequestResponse"
         "401":
           $ref: "#/components/responses/OperationalUnauthorizedResponse"
         "403":
           $ref: "#/components/responses/OperationalForbiddenResponse"
+        "413":
+          $ref: "#/components/responses/OperationalPayloadTooLargeResponse"
         "500":
           $ref: "#/components/responses/OperationalErrorResponse"
 components:
@@ -793,8 +834,20 @@ components:
           const: false
         error:
           type: string
+          description: Mensagem legível; nunca contém o detalhe de erros internos.
+        code:
+          type: string
+          description: >-
+            Código estável dos erros de requisição (400 e 413), ex.:
+            MALFORMED_JSON, EMPTY_BODY, BODY_READ_ERROR, INVALID_REQUEST,
+            PAYLOAD_TOO_LARGE. Ausente em 401, 403, 404 e 500.
+        error_id:
+          type: string
+          format: uuid
+          description: Identificador de correlação com o log do servidor; presente só em 500.
         path:
           type: string
+          description: Caminho solicitado; presente só em 404.
   examples:
     MissingAuthError:
       summary: Requisição sem credencial portadora.
@@ -831,6 +884,24 @@ components:
       value:
         success: false
         error: Invalid bearer credential
+    OperationalMalformedJson:
+      summary: Corpo que não é JSON válido.
+      value:
+        success: false
+        error: Request body is not valid JSON
+        code: MALFORMED_JSON
+    OperationalPayloadTooLarge:
+      summary: Corpo acima do limite de 1 MiB.
+      value:
+        success: false
+        error: Request body exceeds 1048576 bytes
+        code: PAYLOAD_TOO_LARGE
+    OperationalInternalError:
+      summary: Falha interna, sem detalhe do erro.
+      value:
+        success: false
+        error: Internal server error
+        error_id: 3f1c2b7e-9a4d-4e5f-8b6a-0c1d2e3f4a5b
   responses:
     UnitResponse:
       description: Unidade física durável (registro interno).
@@ -939,9 +1010,41 @@ components:
           examples:
             invalidAuth:
               $ref: "#/components/examples/OperationalInvalidAuth"
-    OperationalErrorResponse:
-      description: Falha não tratada (inclui JSON inválido no corpo, comportamento atual do servidor).
+    OperationalBadRequestResponse:
+      description: >-
+        Corpo ausente, JSON malformado, falha de leitura do corpo ou campo
+        inválido. `code` identifica a causa.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/OperationalError"
+          examples:
+            malformedJson:
+              $ref: "#/components/examples/OperationalMalformedJson"
+    OperationalPayloadTooLargeResponse:
+      description: >-
+        Corpo acima de 1 MiB (declarado em Content-Length ou recebido). O
+        servidor responde com `Connection: close` sem ler o restante.
+      headers:
+        Connection:
+          schema:
+            type: string
+            const: close
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OperationalError"
+          examples:
+            payloadTooLarge:
+              $ref: "#/components/examples/OperationalPayloadTooLarge"
+    OperationalErrorResponse:
+      description: >-
+        Falha interna não tratada. O corpo traz só `error_id` para correlação
+        com o log; JSON inválido e corpo grande nunca chegam aqui (400/413).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OperationalError"
+          examples:
+            internalError:
+              $ref: "#/components/examples/OperationalInternalError"

@@ -102,6 +102,42 @@ BEGIN
 END;
 $$;
 
+-- Single building_name contract (R5-07): address_display = 'approximate' keeps
+-- city/state/neighborhood and the 2-decimal coordinates but nulls
+-- building_name, because the building name reveals the exact address. The same
+-- rule is enforced by scripts/validate_conformance.py (DDL token + projection
+-- and feed executors). The positive control (full -> name visible) is the first
+-- assertion of this file and is repeated here on the same row.
+UPDATE listing
+SET price_display = 'visible', address_display = 'approximate'
+WHERE id = '10000000-0000-4000-8000-000000000005';
+
+DO $$
+DECLARE projected RECORD;
+BEGIN
+  SELECT * INTO STRICT projected FROM property_public
+  WHERE id = '10000000-0000-4000-8000-000000000003';
+  IF projected.building_name IS NOT NULL THEN
+    RAISE EXCEPTION 'approximate listing exposed building_name %', projected.building_name;
+  END IF;
+  IF projected.city IS DISTINCT FROM 'São Paulo' OR projected.state IS DISTINCT FROM 'SP'
+     OR projected.latitude_approx IS DISTINCT FROM -23.60
+     OR projected.longitude_approx IS DISTINCT FROM -46.69 THEN
+    RAISE EXCEPTION 'approximate listing must keep city/state and reduced coordinates: % % % %',
+      projected.city, projected.state, projected.latitude_approx, projected.longitude_approx;
+  END IF;
+
+  UPDATE listing SET address_display = 'full'
+  WHERE id = '10000000-0000-4000-8000-000000000005';
+  SELECT * INTO STRICT projected FROM property_public
+  WHERE id = '10000000-0000-4000-8000-000000000003';
+  IF projected.building_name IS DISTINCT FROM 'Edifício Teste' THEN
+    RAISE EXCEPTION 'building_name control: full listing must expose the building name, got %',
+      projected.building_name;
+  END IF;
+END;
+$$;
+
 -- NULL/restricted exposure is fail-closed.
 UPDATE listing
 SET exposure_level = NULL, address_display = 'approximate'
@@ -141,8 +177,7 @@ $$;
 -- regression in one filter cannot be masked by state from another, and
 -- each negative is paired with a positive control proving that the filter
 -- under test, not some other predicate, is what suppresses the row.
--- No scenario asserts building_name under address_display = 'approximate':
--- that column may legitimately be masked there.
+-- building_name under address_display = 'approximate' is asserted NULL above.
 -- =====================================================================
 
 INSERT INTO publication_channel (id, key, name, channel_type, active) VALUES

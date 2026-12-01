@@ -690,9 +690,30 @@ Campos de maior cuidado:
 
 Esta lista é normativa e **legível por máquina**: cada campo é marcado no `schema/mbras.schema.json` com `x-pii: true` e `x-sensitivity` (ex.: `Owner.tax_id`, `Party.tax_id`, `Property.min_accepted_price`). Geradores de projeção e de feed devem derivar os campos sensíveis dessas anotações, não de uma lista paralela em prosa. A cobertura de `x-pii` deve ser expandida até cobrir todos os itens acima.
 
-> **Status (2026-12-01): cobertura parcial.** `schema/mbras.schema.json` tem 4
-> campos anotados com `x-pii: true` para os 13 itens desta lista. Até a
-> cobertura ficar completa, a lista em prosa continua sendo a referência
+> **Status (2026-12-01): cobertura parcial.** `schema/mbras.schema.json` tem 14
+> anotações `x-pii: true`, distribuídas em `$defs/Organization` (`tax_id`),
+> `$defs/Property` (`min_accepted_price`), `$defs/Owner` e `$defs/Party`
+> (`tax_id`, `email`, `phone`, `whatsapp`, `address`, `notes`, em cada um).
+> A contagem é verificável: `grep -c '"x-pii": true' schema/mbras.schema.json`
+> (uma anotação por linha). O número cresce com o schema; não o copie para
+> outros documentos, cite o comando. O gate `DEEP-PII` de
+> `scripts/check_deep_contract_parity.py` verifica um mínimo de cobertura e que
+> as projeções públicas não expõem PII, mas **não** exige cobertura dos 13
+> itens.
+>
+> Itens da lista acima, em 2026-12-01:
+>
+> - **cobertos:** CPF/CNPJ (`tax_id`), telefone, e-mail, endereço completo
+>   (`Owner.address`, `Party.address`), preço mínimo aceito
+>   (`Property.min_accepted_price`) e observações internas sobre o titular
+>   (`Owner.notes`, `Party.notes`);
+> - **sem anotação:** nome do proprietário (`$defs/Owner/properties/name`),
+>   número da unidade (`$defs/Unit/properties/unit_number`), matrícula
+>   (`$defs/Unit/properties/matricula`) e documentos (`$defs/Document`);
+> - **sem campo correspondente identificado no schema:** motivo de venda,
+>   situação financeira e histórico de negociação.
+>
+> Até a cobertura ficar completa, a lista em prosa continua sendo a referência
 > normativa dos campos sensíveis. Ver §14.2.1, item 6.
 
 ## 7.2 Bases de desenho
@@ -1406,7 +1427,7 @@ Esta tabela separa o que é norma (§0.2) do que foi entregue. Os rótulos são:
 | 3 | De/Para v0.1.0-code → v0.2 | Entregue | `mappings/v0.1.0-code-to-v0.2.md`; `docs/migrations/v0.1.0-to-v0.2.md` |
 | 4 | Money em centavos + currency | Entregue | `Money` no schema; `*_amount BIGINT` + `*_currency` no DDL; fixtures `money.centavos.expected.json` e `property.invalid-money.json` |
 | 5 | Unit como âncora de deduplicação | Entregue | `unit` e `dedupe_review_state` no DDL; `entity-resolution.md`; fixtures `unit.*` |
-| 6 | JSON Schema das entidades do MVP | Entregue; anotação de PII **parcial** | `schema/mbras.schema.json`. Só 4 campos têm `x-pii: true` para os 13 itens de §7.1 |
+| 6 | JSON Schema das entidades do MVP | Entregue; anotação de PII **parcial** | `schema/mbras.schema.json`. 14 anotações `x-pii: true` (verifique com `grep -c '"x-pii": true' schema/mbras.schema.json`) cobrem 6 dos 13 itens de §7.1; o detalhe está em §7.1 |
 | 7 | OpenAPI inicial | Entregue | `openapi.yaml`; `scripts/validate_openapi.py` e `openapi-spec-validator` em CI |
 | 8 | Mapeamento RESO → PIBRAS | **Bloqueado** (jurídico) | §4.1; `mappings/reso-to-pibras.md` |
 | 9 | Mapeamento schema.org → PIBRAS | Entregue | `mappings/schema-org-to-pibras.md`; `scripts/export_schema_org.py`; fixtures `schema-org.*` com round-trip no runner |
@@ -1653,7 +1674,7 @@ src/                         # implementação de referência
 scripts/
   validate_conformance.py    # runner: JSON Schema + ExposurePolicy + projeção + feed + schema.org
   validate_openapi.py  export_schema_org.py
-  check_contract_parity.py  check_domain_invariants.py
+  check_contract_parity.py  check_deep_contract_parity.py  check_domain_invariants.py
   check_identity.py  validate_release_policy.py
   qa/
 tests/
@@ -1685,7 +1706,7 @@ A RFC formal e a transição para "Aceito" foram **concluídas** (PIBRAS-RFC-001
 
 - `PolicyDecisionResult`/`applied_rule_ids` no schema (§7.4).
 - Cobertura completa de `x-pii` (§7.1).
-- Precisão de `AuditEvent.id`: `integer` no schema/Zod e `BIGINT` no DDL.
+- Precisão de `AuditEvent.id`: `integer` em `$defs/AuditEvent/properties/id` no schema e no Zod, e `BIGINT` no DDL.
 - Ampliar a superfície OpenAPI e a API de referência além do mínimo.
 - Data de descontinuação de `Owner`/`property_owners` em favor de `Party`/`Ownership`.
 - Crosswalk RESO, bloqueado por questão jurídica (§4.1).

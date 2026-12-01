@@ -44,6 +44,11 @@ Não existem componentes `PortalFeedMapper`, `PortalFeedValidator` ou
   `Listing.address_display`. Um listing `on_request` cujo imóvel tenha
   `asking_price` ainda sairia com preço; a correção normativa é o feed
   consumir `Listing` (ou `property_public`) e respeitar os dois campos.
-- `<Price>` é emitido em reais inteiros (`amount / 100` com `toFixed(0)`),
-  descartando centavos; o canônico é `Money.amount` em centavos.
+- `<Price>` é emitido em reais **sem perda de centavos**, por
+  `formatCentavos` (`src/distribution/portal-xml-generator.ts`):
+  `3500000000` -> `35000000` e `125050` -> `1250.50`. Valores que não sejam
+  inteiros seguros não negativos não geram preço (`formatCentavos` devolve
+  `null`). O canônico continua sendo `Money.amount` em centavos. Teste:
+  `E4-17: exact centavos, rent price and escaped values` em
+  `tests/types/runtime-hardening.test.ts`.
 - O XML gerado não é validado em tempo de execução antes do envio.

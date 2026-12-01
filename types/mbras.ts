@@ -72,7 +72,8 @@ export const DataSubjectRequestType = z.enum(["access", "correction", "deletion"
 export const DataSubjectRequestStatus = z.enum(["received", "verifying_identity", "in_progress", "fulfilled", "rejected", "expired"]);
 export const ImportSourceType = z.enum(["api", "csv", "excel", "xml", "database_dump", "manual"]);
 export const ImportBatchStatus = z.enum(["draft", "mapping", "validating", "reviewing", "imported", "failed", "cancelled"]);
-export const AuditChangeType = z.enum(["insert", "update", "delete"]);
+/** read = leitura sensível auditada (ExposurePolicy.audit_sensitive_reads), sem copiar o valor lido. */
+export const AuditChangeType = z.enum(["insert", "update", "delete", "read"]);
 export const LegalBasisType = z.enum(["consent", "legal_obligation", "public_policy", "research", "contract", "judicial_exercise", "life_protection", "health_protection", "legitimate_interest", "credit_protection"]);
 export const AssessmentStatus = z.enum(["draft", "approved", "rejected", "expired", "revoked"]);
 export const PartnerRole = z.enum(["operator", "independent_controller", "joint_controller"]);
@@ -103,6 +104,10 @@ export const TRUST_TIERS = {
 const uuid = z.string().uuid();
 const datetime = z.string().datetime({ offset: true });
 const dateOnly = z.string().date();
+
+/** Mesmos patterns do JSON Schema (MediaAsset.perceptual_hash e SharingEvent.payload_digest). */
+const PERCEPTUAL_HASH_PATTERN = /^[0-9a-f]{16}$/;
+const PAYLOAD_DIGEST_PATTERN = /^sha256:[0-9a-f]{4,64}$/;
 
 /**
  * Dinheiro: amount em centavos. Ex.: R$ 17.500.000,00 -> { amount: 1750000000, currency: "BRL" }
@@ -447,6 +452,7 @@ export const MediaAsset = z.object({
   visibility: ExposureLevel.optional(),
   is_cover: z.boolean().default(false),
   checksum: z.string().nullish(),
+  perceptual_hash: z.string().regex(PERCEPTUAL_HASH_PATTERN).nullish(), // 64 bits em 16 hex; distinto de checksum
   ai_tags: z.array(z.string()).default([]),
   provenance: Provenance,
   audit: AuditStamp,
@@ -513,6 +519,7 @@ export const DataSubjectRequest = z.object({
   id: uuid,
   tenant_id: uuid,
   party_id: uuid.nullish(),
+  subject_ref_hash: z.string().min(1).nullish(), // prova do titular após a eliminação física
   request_type: DataSubjectRequestType,
   status: DataSubjectRequestStatus,
   requested_at: datetime,
@@ -707,7 +714,7 @@ export const SharingEvent = z.object({
   field_allowlist_version: z.number().int().min(1),
   shared_fields: z.array(z.string().min(1)).min(1),
   record_count: z.number().int().min(0),
-  payload_digest: z.string().min(1),
+  payload_digest: z.string().min(1).regex(PAYLOAD_DIGEST_PATTERN),
   status: SharingEventStatus,
   direction: SharingDirection.optional(), // ausente = hub_to_spoke (DEFAULT do DDL)
   subject_ref_hash: z.string().min(1).nullish(),
@@ -757,6 +764,7 @@ export const AutomatedDecisionRecord = z.object({
   legal_basis_assessment_id: uuid,
   model_ref: z.string().min(1),
   model_version: z.string().min(1),
+  subject_ref_hash: z.string().min(1).nullish(),
   input_categories: z.array(z.string()),
   outcome: AutomatedDecisionOutcome,
   sole_automated: z.boolean(),

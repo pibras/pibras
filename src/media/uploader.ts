@@ -22,8 +22,17 @@ export interface UploadRequest {
   media_rights?: MediaAsset["media_rights"] | undefined;
   /** Base pública das URLs (sobrepõe PIBRAS_MEDIA_BASE_URL). */
   media_base_url?: string | undefined;
-  /** Tamanho máximo aceito em bytes (padrão: MAX_UPLOAD_BYTES). */
+  /**
+   * Tamanho máximo aceito em bytes (padrão: MAX_UPLOAD_BYTES). Pode reduzir o
+   * limite, nunca elevá-lo acima de MAX_ALLOWED_SIZE_BYTES.
+   */
   max_size_bytes?: number | undefined;
+  /**
+   * Confere a assinatura binária (magic bytes) contra o content_type
+   * declarado. Padrão false por compatibilidade; recomendado em toda borda
+   * que recebe arquivo de terceiros.
+   */
+  verify_magic_bytes?: boolean | undefined;
 }
 
 export interface UploadResult {
@@ -43,6 +52,59 @@ export class MediaUploadError extends Error {
 
 /** Tamanho máximo padrão de upload: 50 MiB. */
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+/** Teto absoluto: `max_size_bytes` não eleva o limite acima disto (R4-10). */
+export const MAX_ALLOWED_SIZE_BYTES = 50 * 1024 * 1024;
+
+type SignatureCheck = (bytes: Buffer) => boolean;
+
+const startsWith = (signature: readonly number[], offset = 0): SignatureCheck => (bytes) =>
+  bytes.length >= offset + signature.length && signature.every((byte, idx) => bytes[offset + idx] === byte);
+
+const ascii = (text: string): number[] => [...text].map((ch) => ch.charCodeAt(0));
+
+/** Caixa ISO-BMFF ("....ftyp<brand>"): MP4, MOV, AVIF, HEIC. */
+const isoBmff = (brands?: readonly string[]): SignatureCheck => (bytes) => {
+  if (!startsWith(ascii("ftyp"), 4)(bytes) || bytes.length < 12) return false;
+  if (!brands) return true;
+  const brand = bytes.subarray(8, 12).toString("latin1");
+  return brands.includes(brand);
+};
+
+/** Assinaturas binárias por MIME da allowlist. */
+const MAGIC_BYTE_CHECKS: Readonly<Record<string, SignatureCheck>> = {
+  "image/jpeg": startsWith([0xff, 0xd8, 0xff]),
+  "image/jpg": startsWith([0xff, 0xd8, 0xff]),
+  "image/png": startsWith([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  "image/webp": (bytes) => startsWith(ascii("RIFF"))(bytes) && startsWith(ascii("WEBP"), 8)(bytes),
+  "image/gif": (bytes) => startsWith(ascii("GIF87a"))(bytes) || startsWith(ascii("GIF89a"))(bytes),
+  "image/tiff": (bytes) => startsWith([0x49, 0x49, 0x2a, 0x00])(bytes) || startsWith([0x4d, 0x4d, 0x00, 0x2a])(bytes),
+  "image/avif": isoBmff(["avif", "avis"]),
+  "image/heic": isoBmff(["heic", "heix", "hevc", "hevx", "mif1", "msf1"]),
+  "image/heif": isoBmff(["mif1", "msf1", "heic", "heix"]),
+  "video/mp4": isoBmff(),
+  "video/quicktime": (bytes) => isoBmff()(bytes) || startsWith(ascii("moov"), 4)(bytes) || startsWith(ascii("mdat"), 4)(bytes),
+  "video/webm": startsWith([0x1a, 0x45, 0xdf, 0xa3]),
+  "application/pdf": startsWith(ascii("%PDF-")),
+};
+
+/** Indica se o conteúdo começa com a assinatura esperada para o MIME declarado. */
+export function verifyMagicBytes(fileBuffer: Buffer, contentType: string): boolean {
+  const check = ownValue(MAGIC_BYTE_CHECKS, normalizeMime(contentType));
+  return check !== undefined && Buffer.isBuffer(fileBuffer) && check(fileBuffer);
+}
+
+/** Limite efetivo de tamanho; lança para valores inválidos ou acima do teto absoluto. */
+export function resolveUploadSizeLimit(requested: number | undefined): number {
+  if (requested === undefined) return MAX_UPLOAD_BYTES;
+  if (!Number.isSafeInteger(requested) || requested <= 0) {
+    throw new MediaUploadError("max_size_bytes must be a positive integer");
+  }
+  if (requested > MAX_ALLOWED_SIZE_BYTES) {
+    throw new MediaUploadError(`max_size_bytes cannot exceed the ${MAX_ALLOWED_SIZE_BYTES} byte ceiling`);
+  }
+  return requested;
+}
 
 /**
  * Host neutro usado quando PIBRAS_MEDIA_BASE_URL não está configurado.
@@ -73,6 +135,11 @@ const MIME_EXTENSIONS: Readonly<Record<string, string>> = {
 
 function normalizeMime(contentType: string): string {
   return String(contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+}
+
+/** Consulta só chaves próprias: "constructor" não pode passar pela allowlist. */
+function ownValue<T>(map: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(map, key) ? map[key] : undefined;
 }
 
 /** Valida e devolve o entity_id; lança MediaUploadError para ids inseguros (path traversal). */
@@ -106,12 +173,12 @@ export function buildStorageKey(params: {
  * Extrai extensão normalizada do content-type MIME.
  */
 export function mimeToExtension(contentType: string): string {
-  return MIME_EXTENSIONS[normalizeMime(contentType)] ?? "bin";
+  return ownValue(MIME_EXTENSIONS, normalizeMime(contentType)) ?? "bin";
 }
 
 /** Indica se o content-type está na allowlist de upload. */
 export function isSupportedMediaContentType(contentType: string): boolean {
-  return MIME_EXTENSIONS[normalizeMime(contentType)] !== undefined;
+  return ownValue(MIME_EXTENSIONS, normalizeMime(contentType)) !== undefined;
 }
 
 /**
@@ -144,12 +211,15 @@ function assertUploadRequest(request: UploadRequest): void {
   if (!Buffer.isBuffer(request.file_buffer) || request.file_buffer.length === 0) {
     throw new MediaUploadError("file_buffer must be a non-empty Buffer");
   }
-  const limit = request.max_size_bytes ?? MAX_UPLOAD_BYTES;
+  const limit = resolveUploadSizeLimit(request.max_size_bytes);
   if (request.file_buffer.length > limit) {
     throw new MediaUploadError(`File exceeds the ${limit} byte limit`);
   }
   if (!isSupportedMediaContentType(request.content_type)) {
     throw new MediaUploadError(`Unsupported content_type '${request.content_type}'`);
+  }
+  if (request.verify_magic_bytes === true && !verifyMagicBytes(request.file_buffer, request.content_type)) {
+    throw new MediaUploadError(`File content does not match the declared content_type '${normalizeMime(request.content_type)}'`);
   }
   if (!UPLOAD_SCOPES.has(request.scope)) {
     throw new MediaUploadError(`Unsupported scope '${String(request.scope)}'`);

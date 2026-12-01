@@ -154,7 +154,8 @@
     },
     "AuditChangeType": {
       "type": "string",
-      "enum": ["insert","update","delete"]
+      "enum": ["insert","update","delete","read"],
+      "description": "read registra leitura sensível auditada (ExposurePolicy.audit_sensitive_reads); old_value/new_value nunca copiam o valor lido."
     },
     "LegalBasisType": { "type": "string", "enum": ["consent","legal_obligation","public_policy","research","contract","judicial_exercise","life_protection","health_protection","legitimate_interest","credit_protection"] },
     "AssessmentStatus": { "type": "string", "enum": ["draft","approved","rejected","expired","revoked"] },
@@ -603,7 +604,8 @@
         "media_rights": { "$ref": "#/$defs/MediaRights" },
         "visibility": { "$ref": "#/$defs/ExposureLevel" },
         "is_cover": { "type": "boolean", "default": false },
-        "checksum": { "type": ["string","null"], "description": "Hash perceptual/MD5 para dedupe" },
+        "checksum": { "type": ["string","null"], "description": "Hash criptográfico do arquivo (dedupe exato)." },
+        "perceptual_hash": { "type": ["string","null"], "pattern": "^[0-9a-f]{16}$", "description": "Hash perceptual de 64 bits em 16 hex minúsculos (dedupe visual). Distinto de checksum." },
         "ai_tags": { "type": "array", "items": { "type": "string" } },
         "provenance": { "$ref": "#/$defs/Provenance" },
         "audit": { "$ref": "#/$defs/AuditStamp" }
@@ -700,6 +702,7 @@
         "id": { "type": "string", "format": "uuid" },
         "tenant_id": { "type": "string", "format": "uuid" },
         "party_id": { "type": ["string","null"], "format": "uuid" },
+        "subject_ref_hash": { "type": ["string","null"], "minLength": 1, "description": "Hash do titular (mesmo esquema de SharingEvent.subject_ref_hash). Preserva a prova do pedido depois que a eliminação física anula party_id." },
         "request_type": { "$ref": "#/$defs/DataSubjectRequestType" },
         "status": { "$ref": "#/$defs/DataSubjectRequestStatus" },
         "requested_at": { "type": "string", "format": "date-time" },
@@ -892,7 +895,7 @@
         "id": { "type": "string", "format": "uuid" }, "tenant_id": { "type": "string", "format": "uuid" }, "partner_relationship_id": { "type": "string", "format": "uuid" },
         "processing_purpose_id": { "type": "string", "format": "uuid" }, "legal_basis_assessment_id": { "type": "string", "format": "uuid" }, "field_allowlist_id": { "type": "string", "format": "uuid" },
         "field_allowlist_version": { "type": "integer", "minimum": 1 }, "shared_fields": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
-        "record_count": { "type": "integer", "minimum": 0 }, "payload_digest": { "type": "string", "minLength": 1 }, "status": { "$ref": "#/$defs/SharingEventStatus" },
+        "record_count": { "type": "integer", "minimum": 0 }, "payload_digest": { "type": "string", "minLength": 1, "pattern": "^sha256:[0-9a-f]{4,64}$", "description": "Digest técnico do payload entregue: sha256: seguido de 4 a 64 hex minúsculos (digest completo ou prefixo)." }, "status": { "$ref": "#/$defs/SharingEventStatus" },
         "direction": { "$ref": "#/$defs/SharingDirection", "default": "hub_to_spoke" },
         "subject_ref_hash": { "type": ["string","null"], "minLength": 1, "description": "Hash do titular quando o evento é individual; nulo em lotes." },
         "correlation_id": { "type": "string", "minLength": 1 }, "occurred_at": { "type": "string", "format": "date-time" }, "failure_code": { "type": ["string","null"] }
@@ -923,6 +926,7 @@
       "properties": {
         "id": { "type": "string", "format": "uuid" }, "tenant_id": { "type": "string", "format": "uuid" }, "processing_purpose_id": { "type": "string", "format": "uuid" },
         "legal_basis_assessment_id": { "type": "string", "format": "uuid" }, "model_ref": { "type": "string", "minLength": 1 }, "model_version": { "type": "string", "minLength": 1 },
+        "subject_ref_hash": { "type": ["string","null"], "minLength": 1, "description": "Hash do titular afetado (mesmo esquema de SharingEvent.subject_ref_hash); permite atender acesso e revisão (LGPD art. 20) sem guardar identificador direto." },
         "input_categories": { "type": "array", "items": { "type": "string" } }, "outcome": { "$ref": "#/$defs/AutomatedDecisionOutcome" }, "sole_automated": { "type": "boolean" },
         "review_status": { "$ref": "#/$defs/AutomatedReviewStatus" }, "review_request_ref": { "type": ["string","null"] }, "explanation_ref": { "type": ["string","null"] },
         "decided_at": { "type": "string", "format": "date-time" }, "reviewed_at": { "type": ["string","null"], "format": "date-time" }

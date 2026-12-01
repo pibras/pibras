@@ -90,6 +90,14 @@ function parseTime(value: string | null | undefined): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+/** Instante do relógio injetado; Date inválido é rejeitado em vez de gerar NaN. */
+function clockMs(now: Date | undefined): number {
+  if (now === undefined) return Date.now();
+  const ms = now.getTime();
+  if (!Number.isFinite(ms)) throw new RangeError("options.now must be a valid Date");
+  return ms;
+}
+
 function describeError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   const trimmed = message.trim();
@@ -196,9 +204,15 @@ export class PollingScheduler {
   /**
    * Finaliza uma execução bem sucedida de polling delta.
    * Lança PollingLockError se o token da janela não for o lock corrente
-   * (execução que perdeu o lease para outro worker).
+   * (execução que perdeu o lease para outro worker). `options.now` injeta o
+   * relógio (testes e reprocessamento determinístico).
    */
-  public static recordSuccess(job: PollingJobState, window: DeltaWindow, recordsFetched: number): PollingJobState {
+  public static recordSuccess(
+    job: PollingJobState,
+    window: DeltaWindow,
+    recordsFetched: number,
+    options?: { now?: Date | undefined },
+  ): PollingJobState {
     if (!job.current_lock_token || job.current_lock_token !== window.lock_token) {
       throw new PollingLockError(`Job ${job.id}: lock token mismatch; the window no longer owns the lease`);
     }
@@ -206,7 +220,7 @@ export class PollingScheduler {
       throw new RangeError(`recordsFetched must be a non-negative integer, got ${recordsFetched}`);
     }
 
-    const nowMs = Date.now();
+    const nowMs = clockMs(options?.now);
     const previousCursor = parseTime(job.last_sync_timestamp);
     const windowEnd = parseTime(window.end_time);
     // O cursor nunca retrocede.
@@ -234,18 +248,18 @@ export class PollingScheduler {
    *
    * Se o job está com lock ativo, `options.lock_token` precisa ser o token
    * corrente; caso contrário lança PollingLockError. Falha na sonda half-open
-   * reabre o circuito imediatamente.
+   * reabre o circuito imediatamente. `options.now` injeta o relógio.
    */
   public static recordFailure(
     job: PollingJobState,
     error: Error | string,
-    options?: { lock_token?: string | undefined },
+    options?: { lock_token?: string | undefined; now?: Date | undefined },
   ): PollingJobState {
     if (job.current_lock_token !== null && options?.lock_token !== job.current_lock_token) {
       throw new PollingLockError(`Job ${job.id}: failure reported without the current lock token`);
     }
 
-    const nowMs = Date.now();
+    const nowMs = clockMs(options?.now);
     const failures = job.consecutive_failures + 1;
     const isCircuitBroken = job.half_open || failures >= job.max_consecutive_failures;
 

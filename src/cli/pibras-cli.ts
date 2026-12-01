@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { readFileSync, writeFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 // Importa os módulos diretamente (não o barrel src/index.ts) para não criar
@@ -5,10 +6,10 @@ import { fileURLToPath } from "node:url";
 import { GenericCSVMapper, type MappedEntityBundle } from "../ingestion/mappers/generic-csv-mapper.ts";
 import { KenloMapper, type KenloRawPayload, type KenloMappedResult } from "../ingestion/mappers/kenlo-mapper.ts";
 import { ZapXMLMapper, type ZapXMLMappedBundle } from "../ingestion/mappers/zap-xml-mapper.ts";
-import { DeadLetterQueue, type DeadLetterRecord, type DLQErrorCode } from "../ingestion/dlq.ts";
+import { DeadLetterQueue, type DLQErrorCode, type SafeDeadLetterRecord } from "../ingestion/dlq.ts";
 import { PortalXMLGenerator, type FeedItemInput } from "../distribution/portal-xml-generator.ts";
 import { sanitizeString } from "../dedupe/normalizer.ts";
-import { Property as PropertySchema, Unit as UnitSchema } from "../../types/mbras.ts";
+import * as PibrasSchemas from "../../types/mbras.ts";
 import type { SourceSystem } from "../../types/mbras.ts";
 
 export interface CLIResult {
@@ -16,10 +17,46 @@ export interface CLIResult {
   success: boolean;
   total_processed: number;
   message: string;
-  /** Registros que falharam e foram enviados à DLQ. */
+  /** Registros que falharam e foram enviados à DLQ (visão segura: sem stack, PII redigida). */
   failed?: number;
-  dead_letters?: DeadLetterRecord[];
+  dead_letters?: SafeDeadLetterRecord[];
   output?: unknown;
+}
+
+/** Schema de entidade exportado por types/mbras.ts (objeto Zod com safeParse). */
+interface EntitySchema {
+  safeParse(value: unknown): {
+    success: boolean;
+    error?: { issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; message: string }> } | undefined;
+  };
+}
+
+function isEntitySchema(value: unknown): value is EntitySchema {
+  if (value === null || typeof value !== "object") return false;
+  const candidate = value as { safeParse?: unknown; shape?: unknown };
+  return typeof candidate.safeParse === "function" && candidate.shape !== null && typeof candidate.shape === "object";
+}
+
+/**
+ * Entidades validáveis: todo objeto Zod exportado por types/mbras.ts com nome
+ * em PascalCase (Property, Unit, Building, Listing, ExposurePolicy,
+ * DataSubjectRequest, SharingEvent, Party, Ownership, MediaAsset...).
+ */
+const ENTITY_SCHEMAS: ReadonlyMap<string, EntitySchema> = new Map(
+  (Object.entries(PibrasSchemas) as Array<[string, unknown]>)
+    .filter((entry): entry is [string, EntitySchema] => /^[A-Z][A-Za-z0-9]*$/.test(entry[0]) && isEntitySchema(entry[1]))
+    .sort(([a], [b]) => a.localeCompare(b)),
+);
+
+/** Nomes aceitos por `validate --entity`, em ordem alfabética. */
+export function listValidatableEntities(): string[] {
+  return [...ENTITY_SCHEMAS.keys()];
+}
+
+function entitySchema(name: string): EntitySchema {
+  const schema = ENTITY_SCHEMAS.get(name);
+  if (!schema) throw new Error(`Entity schema '${name}' is not exported by types/mbras.ts`);
+  return schema;
 }
 
 export interface CsvRecord {
@@ -32,7 +69,8 @@ export interface CsvRecord {
 
 export interface ValidationIssue {
   index: number;
-  entity: "property" | "unit" | "item";
+  /** "property"/"unit" na detecção automática; o nome do schema com --entity; "item" para JSON inválido. */
+  entity: string;
   path: string;
   message: string;
 }
@@ -139,20 +177,21 @@ function normalizeHeader(header: string): string {
   return sanitizeString(header).replace(/\s+/g, "_");
 }
 
+/** Enfileira na DLQ e devolve a visão segura (sem stack; PII redigida) para a saída do CLI. */
 function deadLetter(params: {
   source: SourceSystem;
   recordId: string;
   payload: Record<string, unknown> | string;
   code: DLQErrorCode;
   error: unknown;
-}): DeadLetterRecord {
-  return DeadLetterQueue.enqueue({
+}): SafeDeadLetterRecord {
+  return DeadLetterQueue.toSafeJSON(DeadLetterQueue.enqueue({
     source_system: params.source,
     source_record_id: params.recordId,
     raw_payload: params.payload,
     error_code: params.code,
     error: params.error instanceof Error ? params.error : String(params.error),
-  });
+  }));
 }
 
 function failure(command: string, message: string): CLIResult {
@@ -163,7 +202,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function batchResult<T>(command: string, results: T[], deadLetters: DeadLetterRecord[], noun: string): CLIResult {
+function batchResult<T>(command: string, results: T[], deadLetters: SafeDeadLetterRecord[], noun: string): CLIResult {
   return {
     command,
     success: results.length > 0 || deadLetters.length === 0,
@@ -196,6 +235,50 @@ function zodIssues(index: number, entity: ValidationIssue["entity"], issues: Rea
   }));
 }
 
+function schemaIssues(index: number, entity: string, schemaName: string, value: unknown): ValidationIssue[] {
+  const result = entitySchema(schemaName).safeParse(value);
+  return result.success ? [] : zodIssues(index, entity, result.error?.issues ?? []);
+}
+
+/** Valida o item contra uma entidade nomeada (--entity). */
+function validateAs(index: number, entityName: string, item: unknown): ValidationIssue[] {
+  if (!isPlainObject(item)) return [{ index, entity: "item", path: "(root)", message: "expected a JSON object" }];
+  return schemaIssues(index, entityName, entityName, item);
+}
+
+/** Detecção automática: Property, ou bundle { property, unit }. */
+function validateAutoDetected(index: number, item: unknown): ValidationIssue[] {
+  if (!isPlainObject(item)) return [{ index, entity: "item", path: "(root)", message: "expected a JSON object" }];
+  if ("property" in item && !("id" in item)) {
+    return [
+      ...schemaIssues(index, "property", "Property", item["property"]),
+      ...(item["unit"] != null ? schemaIssues(index, "unit", "Unit", item["unit"]) : []),
+    ];
+  }
+  return schemaIssues(index, "property", "Property", item);
+}
+
+/** Extrai `--entity <Nome>` ou `--entity=<Nome>`; devolve os demais argumentos. */
+function parseEntityFlag(args: readonly string[]): { entity: string | undefined; rest: string[]; error: string | null } {
+  const rest: string[] = [];
+  let entity: string | undefined;
+  for (let idx = 0; idx < args.length; idx++) {
+    const arg = args[idx] ?? "";
+    if (arg === "--entity") {
+      const value = args[idx + 1];
+      if (!value || value.startsWith("--")) return { entity, rest, error: "--entity requires a schema name" };
+      entity = value;
+      idx++;
+    } else if (arg.startsWith("--entity=")) {
+      entity = arg.slice("--entity=".length);
+      if (!entity) return { entity: undefined, rest, error: "--entity requires a schema name" };
+    } else {
+      rest.push(arg);
+    }
+  }
+  return { entity, rest, error: null };
+}
+
 export class PibrasCLI {
   public static runCsvImport(filePath: string): CLIResult {
     let records: CsvRecord[];
@@ -211,7 +294,7 @@ export class PibrasCLI {
     }
     const headers = header.fields.map(normalizeHeader);
     const results: MappedEntityBundle[] = [];
-    const deadLetters: DeadLetterRecord[] = [];
+    const deadLetters: SafeDeadLetterRecord[] = [];
 
     for (const record of rows) {
       const row: Record<string, unknown> = {};
@@ -242,7 +325,7 @@ export class PibrasCLI {
     const items: unknown[] = Array.isArray(parsed.value) ? parsed.value : [parsed.value];
 
     const results: KenloMappedResult[] = [];
-    const deadLetters: DeadLetterRecord[] = [];
+    const deadLetters: SafeDeadLetterRecord[] = [];
     items.forEach((item, idx) => {
       const recordId = isPlainObject(item) && item["codigo"] != null ? String(item["codigo"]) : `item-${idx}`;
       if (!isPlainObject(item)) {
@@ -268,7 +351,7 @@ export class PibrasCLI {
     }
 
     const results: ZapXMLMappedBundle[] = [];
-    const deadLetters: DeadLetterRecord[] = [];
+    const deadLetters: SafeDeadLetterRecord[] = [];
     xmlItems.forEach((item, idx) => {
       try {
         results.push(ZapXMLMapper.mapXmlItem(item));
@@ -281,10 +364,16 @@ export class PibrasCLI {
   }
 
   /**
-   * Valida Property (ou bundles { property, unit }) contra os schemas Zod e
-   * lista cada erro com caminho e mensagem.
+   * Valida itens JSON contra os schemas Zod e lista cada erro com caminho e
+   * mensagem. Com `options.entity`, valida contra qualquer entidade exportada
+   * por types/mbras.ts (Listing, ExposurePolicy, Party...). Sem ele, detecta
+   * Property ou bundles { property, unit }.
    */
-  public static runValidate(filePath: string): CLIResult {
+  public static runValidate(filePath: string, options?: { entity?: string | undefined }): CLIResult {
+    const entityName = options?.entity;
+    if (entityName !== undefined && !ENTITY_SCHEMAS.has(entityName)) {
+      return failure("validate", `Unknown entity '${entityName}'. Available: ${listValidatableEntities().join(", ")}`);
+    }
     const parsed = readJson(filePath);
     if (!parsed.ok) return failure("validate", parsed.error);
     const items: unknown[] = Array.isArray(parsed.value) ? parsed.value : [parsed.value];
@@ -292,21 +381,11 @@ export class PibrasCLI {
     const issues: ValidationIssue[] = [];
     let invalid = 0;
     items.forEach((item, index) => {
-      const before = issues.length;
-      if (!isPlainObject(item)) {
-        issues.push({ index, entity: "item", path: "(root)", message: "expected a JSON object" });
-      } else if ("property" in item && !("id" in item)) {
-        const property = PropertySchema.safeParse(item["property"]);
-        if (!property.success) issues.push(...zodIssues(index, "property", property.error.issues));
-        if (item["unit"] != null) {
-          const unit = UnitSchema.safeParse(item["unit"]);
-          if (!unit.success) issues.push(...zodIssues(index, "unit", unit.error.issues));
-        }
-      } else {
-        const property = PropertySchema.safeParse(item);
-        if (!property.success) issues.push(...zodIssues(index, "property", property.error.issues));
-      }
-      if (issues.length > before) invalid++;
+      const itemIssues = entityName !== undefined
+        ? validateAs(index, entityName, item)
+        : validateAutoDetected(index, item);
+      issues.push(...itemIssues);
+      if (itemIssues.length > 0) invalid++;
     });
 
     return {
@@ -314,8 +393,8 @@ export class PibrasCLI {
       success: invalid === 0 && items.length > 0,
       total_processed: items.length,
       failed: invalid,
-      message: `${items.length - invalid} of ${items.length} item(s) valid against the PIBRAS Property schema.`,
-      output: { valid: items.length - invalid, invalid, issues },
+      message: `${items.length - invalid} of ${items.length} item(s) valid against the PIBRAS ${entityName ?? "Property"} schema.`,
+      output: { entity: entityName ?? "auto", valid: items.length - invalid, invalid, issues },
     };
   }
 
@@ -368,7 +447,7 @@ const USAGE = [
   "  pibras-cli import-csv <file.csv>",
   "  pibras-cli import-kenlo <file.json>",
   "  pibras-cli import-xml <file.xml>",
-  "  pibras-cli validate <file.json>",
+  "  pibras-cli validate <file.json> [--entity <SchemaName>]",
   "  pibras-cli generate-feed <items.json> [pibras|zap] [output.xml]",
 ].join("\n");
 
@@ -384,7 +463,14 @@ export function runPibrasCli(argv: string[]): number {
   if (command === "import-csv") res = PibrasCLI.runCsvImport(targetFile);
   else if (command === "import-kenlo") res = PibrasCLI.runKenloImport(targetFile);
   else if (command === "import-xml") res = PibrasCLI.runXmlImport(targetFile);
-  else if (command === "validate") res = PibrasCLI.runValidate(targetFile);
+  else if (command === "validate") {
+    const flags = parseEntityFlag(rest);
+    if (flags.error) {
+      console.error(`${flags.error}\n${USAGE}`);
+      return 1;
+    }
+    res = PibrasCLI.runValidate(targetFile, { entity: flags.entity });
+  }
   else if (command === "generate-feed") {
     const format = rest[0] ?? "pibras";
     if (format !== "pibras" && format !== "zap") {

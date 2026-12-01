@@ -10,7 +10,7 @@ readme = "README.md"
 # Exact pin = canonical CI toolchain, not a consumer floor. See README "Status do empacotamento".
 requires-python = "==3.13.9"
 license = "Apache-2.0"
-license-files = ["LICENSE", "LICENSE-CODE", "LICENSE-DOCS"]
+license-files = ["LICENSE", "LICENSE-CODE", "licenses/Apache-2.0.txt"]
 keywords = ["pibras", "real-estate", "imoveis", "json-schema", "conformance", "lgpd"]
 classifiers = [
     "Development Status :: 3 - Alpha",

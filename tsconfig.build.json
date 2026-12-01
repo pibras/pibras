@@ -8,6 +8,7 @@
     "declarationMap": true,
     "sourceMap": true,
     "rewriteRelativeImportExtensions": true,
+    "noUnusedLocals": true,
     "incremental": false
   },
   "include": ["types/**/*.ts", "src/**/*.ts"],

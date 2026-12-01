@@ -121,18 +121,57 @@ function unique(values: Iterable<string>): string[] {
   return [...new Set(values)];
 }
 
+export type SubjectKeyKind = "cpf" | "cnpj" | "email" | "other";
+
+/** CPF/CNPJ formatado: só dígitos e pontuação usual (`.`, `-`, `/`, espaço). */
+const TAX_ID_SHAPE = /^[\d.\-/\s]+$/;
+
+/**
+ * Normaliza a chave do titular antes do HMAC: CPF (11 dígitos) e CNPJ (14)
+ * viram só dígitos, então `111.444.777-35` e `11144477735` geram o mesmo hash;
+ * e-mail e demais chaves usam NFKC, `trim` e minúsculas.
+ */
+export function normalizeSubjectKey(subjectKey: string): { kind: SubjectKeyKind; value: string } {
+  const text = requireText(subjectKey, "subjectKey").normalize("NFKC").trim();
+  if (TAX_ID_SHAPE.test(text)) {
+    const digits = text.replace(/\D/g, "");
+    if (digits.length === 11) return { kind: "cpf", value: digits };
+    if (digits.length === 14) return { kind: "cnpj", value: digits };
+  }
+  return { kind: text.includes("@") ? "email" : "other", value: text.toLowerCase() };
+}
+
+export interface SubjectRef {
+  subject_ref_hash: string;
+  /** Versão do pepper usada (rotação); `null` quando o chamador não a informou. */
+  pepper_id: string | null;
+  key_kind: SubjectKeyKind;
+}
+
+/** Referência pseudônima com a versão do pepper, para rotação controlada. */
+export function computeSubjectRef(
+  tenantId: string,
+  subjectKey: string,
+  pepper: string,
+  options: { pepper_id?: string | null | undefined } = {},
+): SubjectRef {
+  requireText(tenantId, "tenantId");
+  if (typeof pepper !== "string" || pepper.length < MIN_PEPPER_LENGTH) {
+    fail("weak_pepper", `pepper must have at least ${MIN_PEPPER_LENGTH} characters`);
+  }
+  const pepperId = options.pepper_id ?? null;
+  if (pepperId !== null && !nonEmpty(pepperId)) fail("invalid_pepper_id", "pepper_id must be a non-empty string");
+  const key = normalizeSubjectKey(subjectKey);
+  const hash = createHmac("sha256", pepper).update(`${tenantId}:${key.value}`).digest("hex");
+  return { subject_ref_hash: hash, pepper_id: pepperId, key_kind: key.kind };
+}
+
 /**
  * Referência pseudônima do titular para o ledger. HMAC com segredo (pepper):
  * hash puro de CPF é reversível por enumeração e continua sendo dado pessoal.
  */
 export function computeSubjectRefHash(tenantId: string, subjectKey: string, pepper: string): string {
-  requireText(tenantId, "tenantId");
-  requireText(subjectKey, "subjectKey");
-  if (typeof pepper !== "string" || pepper.length < MIN_PEPPER_LENGTH) {
-    fail("weak_pepper", `pepper must have at least ${MIN_PEPPER_LENGTH} characters`);
-  }
-  const normalized = subjectKey.normalize("NFKC").trim().toLowerCase();
-  return createHmac("sha256", pepper).update(`${tenantId}:${normalized}`).digest("hex");
+  return computeSubjectRef(tenantId, subjectKey, pepper).subject_ref_hash;
 }
 
 /* ------------------------------------------------------------------ *
@@ -195,12 +234,42 @@ export function createDataSubjectRequest(
   } satisfies DataSubjectRequest, "data_subject_request");
 }
 
-/** Identidade verificada de forma proporcional: libera execução e propagação. */
-export function markIdentityVerified(request: DataSubjectRequest): DataSubjectRequest {
+export interface IdentityVerification {
+  /** Operador que verificou (id interno, nunca dado do titular). */
+  verified_by?: string | undefined;
+  /** Momento da verificação; ausente = relógio do serviço. */
+  verified_at?: string | undefined;
+}
+
+/** Marcador sem PII gravado em `notes` (o schema estrito do DSAR não tem metadado livre). */
+export const IDENTITY_VERIFICATION_NOTE_PREFIX = "identity_verified";
+
+function verificationNote(request: DataSubjectRequest, verification: IdentityVerification, options: PrivacyServiceOptions): string {
+  const verifiedBy = requireText(verification.verified_by, "verified_by");
+  const now = clockOf(options).now();
+  const verifiedAt = verification.verified_at === undefined ? now : parseInstant(verification.verified_at, "verified_at");
+  if (verifiedAt.getTime() > now.getTime() + CLOCK_SKEW_MS) fail("verified_at_in_future", "verified_at cannot be in the future");
+  if (verifiedAt.getTime() < parseInstant(request.requested_at, "requested_at").getTime()) {
+    fail("verified_before_request", "verified_at cannot precede requested_at");
+  }
+  return `${IDENTITY_VERIFICATION_NOTE_PREFIX}: verified_by=${verifiedBy}; verified_at=${verifiedAt.toISOString()}`;
+}
+
+/**
+ * Identidade verificada de forma proporcional: libera execução e propagação.
+ * Com `verification`, registra quem verificou e quando (sem dado do titular).
+ */
+export function markIdentityVerified(
+  request: DataSubjectRequest,
+  verification?: IdentityVerification,
+  options: PrivacyServiceOptions = {},
+): DataSubjectRequest {
   if (request.status !== "received" && request.status !== "verifying_identity") {
     fail("invalid_transition", `cannot verify identity of a request in status '${request.status}'`);
   }
-  return conform(DataSubjectRequestSchema, { ...request, status: "in_progress" }, "data_subject_request");
+  const note = verification === undefined ? null : verificationNote(request, verification, options);
+  const notes = note === null ? {} : { notes: [request.notes, note].filter(nonEmpty).join("\n") };
+  return conform(DataSubjectRequestSchema, { ...request, status: "in_progress", ...notes }, "data_subject_request");
 }
 
 function requireActionable(request: DataSubjectRequest, allowed: ReadonlyArray<DataSubjectRequest["status"]>): void {
@@ -384,10 +453,22 @@ export interface FulfillDeletionInput {
   actor: string;
   /** `anonymize` (padrão) preserva o registro sem PII; `delete` o marca para remoção física. */
   resolution_action?: "anonymize" | "delete" | undefined;
+  /**
+   * Propagações do pedido (ver `planDsarPropagation`). Qualquer uma fora de
+   * `fulfilled`/`not_applicable` impede o `fulfilled`: o pedido segue
+   * `in_progress` com `outcome: "partially_fulfilled"`.
+   */
+  propagations?: readonly DSARPropagation[] | undefined;
 }
+
+export type DeletionOutcome = "fulfilled" | "partially_fulfilled";
 
 export interface DeletionFulfillment {
   request: DataSubjectRequest;
+  /** `partially_fulfilled` = execução local feita, propagação a parceiros pendente. */
+  outcome: DeletionOutcome;
+  /** Propagações que ainda impedem a conclusão (pending, sent, acknowledged, failed). */
+  outstanding_propagation_ids: string[];
   anonymized_records: SubjectRecord[];
   deleted_record_ids: string[];
   audit_events: AuditEvent[];
@@ -395,7 +476,34 @@ export interface DeletionFulfillment {
   fulfilled_late: boolean;
 }
 
-/** Executa um pedido de eliminação e devolve o DSAR `fulfilled` com prova sem PII. */
+/** Só estes status encerram a propagação; `acknowledged` ainda não prova a eliminação. */
+const CLOSED_PROPAGATION_STATUSES: ReadonlySet<DSARPropagation["status"]> = new Set<DSARPropagation["status"]>([
+  "fulfilled",
+  "not_applicable",
+]);
+
+function outstandingPropagations(request: DataSubjectRequest, propagations: readonly DSARPropagation[]): string[] {
+  for (const propagation of propagations) {
+    if (propagation?.data_subject_request_id !== request.id) {
+      fail("propagation_not_linked_to_request", "every propagation must belong to the request being fulfilled");
+    }
+  }
+  return propagations.filter((p) => !CLOSED_PROPAGATION_STATUSES.has(p.status)).map((p) => p.id);
+}
+
+function assertRecordsLinked(request: DataSubjectRequest, records: readonly SubjectRecord[]): void {
+  const linked = new Set([...(request.party_id ? [request.party_id] : []), ...request.affected_record_ids]);
+  for (const record of records) {
+    if (!linked.has(record.id)) {
+      fail("record_not_linked_to_request", "every record must be the request subject or listed in affected_record_ids");
+    }
+  }
+}
+
+/**
+ * Executa um pedido de eliminação com prova sem PII. Só devolve o DSAR
+ * `fulfilled` quando todas as propagações informadas estão encerradas.
+ */
 export function fulfillDeletionRequest(input: FulfillDeletionInput, options: PrivacyServiceOptions = {}): DeletionFulfillment {
   const { request } = input;
   if (request.request_type !== "deletion") fail("not_a_deletion_request", "only deletion requests can be fulfilled here");
@@ -403,13 +511,8 @@ export function fulfillDeletionRequest(input: FulfillDeletionInput, options: Pri
   const actor = requireText(input.actor, "actor");
   const action = input.resolution_action ?? "anonymize";
   if (action !== "anonymize" && action !== "delete") fail("invalid_resolution_action", "resolution_action must be anonymize or delete");
-
-  const linked = new Set([...(request.party_id ? [request.party_id] : []), ...request.affected_record_ids]);
-  for (const record of input.records) {
-    if (!linked.has(record.id)) {
-      fail("record_not_linked_to_request", "every record must be the request subject or listed in affected_record_ids");
-    }
-  }
+  assertRecordsLinked(request, input.records);
+  const outstanding = outstandingPropagations(request, input.propagations ?? []);
 
   const fulfilledAt = (options.now ?? (() => new Date()))();
   const stamped: PrivacyServiceOptions = { ...options, now: () => fulfilledAt };
@@ -431,10 +534,11 @@ export function fulfillDeletionRequest(input: FulfillDeletionInput, options: Pri
       )
     : [];
 
+  const complete = outstanding.length === 0;
   const fulfilled = conform(DataSubjectRequestSchema, {
     ...request,
-    status: "fulfilled",
-    fulfilled_at: fulfilledAt.toISOString(),
+    status: complete ? "fulfilled" : "in_progress",
+    fulfilled_at: complete ? fulfilledAt.toISOString() : null,
     resolution_action: action,
     affected_record_ids: unique([...request.affected_record_ids, ...input.records.map((record) => record.id)]),
     audit_log_ref: request.audit_log_ref ?? `auditlog:dsar:${request.id}`,
@@ -442,12 +546,125 @@ export function fulfillDeletionRequest(input: FulfillDeletionInput, options: Pri
 
   return {
     request: fulfilled,
+    outcome: complete ? "fulfilled" : "partially_fulfilled",
+    outstanding_propagation_ids: outstanding,
     anonymized_records: anonymized.map((result) => result.record),
     deleted_record_ids: action === "delete" ? input.records.map((record) => record.id) : [],
     audit_events: [...anonymized.map((result) => result.audit_event), ...deletionEvents],
     evidence: anonymized.map((result) => result.evidence),
     fulfilled_late: fulfilledAt.getTime() > parseInstant(request.due_at, "due_at").getTime(),
   };
+}
+
+/* ------------------------------------------------------------------ *
+ * Acesso e portabilidade (LGPD art. 18, II e V)
+ * ------------------------------------------------------------------ */
+
+/**
+ * Campos do próprio titular exportados. Ficam de fora `notes` (anotação interna
+ * que pode citar terceiros), `provenance` e `audit` (ids de operadores).
+ */
+const SUBJECT_EXPORT_FIELDS: readonly string[] = [
+  "id", "party_type", "owner_type", "name", "legal_name", "tax_id", "email", "phone", "whatsapp", "address",
+  "preferred_contact", "marketing_consent", "legal_basis", "processing_purpose",
+];
+
+export interface SubjectExportInput {
+  request: DataSubjectRequest;
+  /** Registros do titular: devem ser o `party_id` do pedido ou constar em `affected_record_ids`. */
+  records: readonly SubjectRecord[];
+  actor: string;
+  /** Ledger para informar com quem os dados foram compartilhados (só no acesso). */
+  sharing_events?: readonly SubjectSharingEvent[] | undefined;
+  subject_ref_hash?: string | undefined;
+}
+
+export interface SubjectSharingDisclosure {
+  partner_relationship_id: string;
+  shared_fields: string[];
+  occurred_at: string;
+  status: SharingEvent["status"];
+}
+
+export interface SubjectDataExport {
+  request: DataSubjectRequest;
+  format: "pibras.dsar.access.v1" | "pibras.dsar.portability.v1";
+  generated_at: string;
+  /** Somente dados do titular, sem PII de terceiros. */
+  records: Array<Record<string, unknown>>;
+  /** Compartilhamentos do titular (acesso); vazio na portabilidade. */
+  sharing: SubjectSharingDisclosure[];
+  /** Leitura integral de cada registro exportado (sem valores). */
+  audit_events: SensitiveReadAuditEvent[];
+}
+
+function subjectView(record: SubjectRecord): Record<string, unknown> {
+  const source = record as unknown as Record<string, unknown>;
+  return structuredClone(
+    Object.fromEntries(SUBJECT_EXPORT_FIELDS.filter((key) => source[key] !== undefined).map((key) => [key, source[key]])),
+  );
+}
+
+function sharingDisclosure(request: DataSubjectRequest, input: SubjectExportInput): SubjectSharingDisclosure[] {
+  const subjectRef = input.subject_ref_hash;
+  if (!nonEmpty(subjectRef)) return [];
+  return (input.sharing_events ?? [])
+    .filter((event) => event.tenant_id === request.tenant_id && event.subject_ref_hash === subjectRef && PROPAGATING_SHARING_STATUSES.has(event.status))
+    .map((event) => ({
+      partner_relationship_id: event.partner_relationship_id,
+      shared_fields: [...event.shared_fields],
+      occurred_at: event.occurred_at,
+      status: event.status,
+    }));
+}
+
+function executeSubjectExport(
+  input: SubjectExportInput,
+  type: "access" | "portability",
+  options: PrivacyServiceOptions,
+): SubjectDataExport {
+  const { request } = input;
+  if (request.request_type !== type) fail(`not_${type}_request`, `only ${type} requests can be exported here`);
+  requireActionable(request, ["in_progress"]);
+  const actor = requireText(input.actor, "actor");
+  if (!Array.isArray(input.records) || input.records.length === 0) fail("no_subject_records", "an export needs at least one subject record");
+  assertRecordsLinked(request, input.records);
+
+  const generatedAt = clockOf(options).now();
+  const stamped: PrivacyServiceOptions = { ...options, now: () => generatedAt };
+  const auditEvents = input.records.flatMap((record) => {
+    const event = createSensitiveReadAuditEvent(
+      { policy: { audit_sensitive_reads: true }, entity_type: subjectEntityType(record), entity_id: record.id, field: "*", actor },
+      stamped,
+    );
+    return event ? [event] : [];
+  });
+  const fulfilled = conform(DataSubjectRequestSchema, {
+    ...request,
+    status: "fulfilled",
+    fulfilled_at: generatedAt.toISOString(),
+    affected_record_ids: unique([...request.affected_record_ids, ...input.records.map((record) => record.id)]),
+    audit_log_ref: request.audit_log_ref ?? `auditlog:dsar:${request.id}`,
+  } satisfies DataSubjectRequest, "data_subject_request");
+
+  return {
+    request: fulfilled,
+    format: type === "access" ? "pibras.dsar.access.v1" : "pibras.dsar.portability.v1",
+    generated_at: generatedAt.toISOString(),
+    records: input.records.map(subjectView),
+    sharing: type === "access" ? sharingDisclosure(request, input) : [],
+    audit_events: auditEvents,
+  };
+}
+
+/** Confirmação e acesso (art. 18, I-II): dados do titular e com quem foram compartilhados. */
+export function executeAccessExport(input: SubjectExportInput, options: PrivacyServiceOptions = {}): SubjectDataExport {
+  return executeSubjectExport(input, "access", options);
+}
+
+/** Portabilidade (art. 18, V): só os dados fornecidos pelo titular, em formato estruturado. */
+export function executePortabilityExport(input: SubjectExportInput, options: PrivacyServiceOptions = {}): SubjectDataExport {
+  return executeSubjectExport(input, "portability", options);
 }
 
 /* ------------------------------------------------------------------ *

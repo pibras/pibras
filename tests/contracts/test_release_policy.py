@@ -54,7 +54,8 @@ def schema() -> dict:
 
 
 def validator() -> Draft202012Validator:
-    return Draft202012Validator(schema())
+    # Mirrors scripts/validate_release_policy.py: format assertions are on.
+    return Draft202012Validator(schema(), format_checker=Draft202012Validator.FORMAT_CHECKER)
 
 
 def identity_approval() -> dict:
@@ -260,6 +261,40 @@ class TestCumulativePhaseGates:
     def test_complete_chain_passes_cli_with_licence_check(self, phase: str, tmp_path) -> None:
         result = run_validator_cli(base_policy(phase, chain(PHASE_GATES[phase])), tmp_path)
         assert result.returncode == 0, result.stderr
+
+
+class TestApprovalDateFormat:
+    """Approval dates are real calendar dates (format: date + FORMAT_CHECKER, R5-09)."""
+
+    @pytest.mark.parametrize("bad_date", ["2026-99-99", "2026-02-30", "2026-13-01", "2026-00-10"])
+    def test_impossible_date_is_rejected_by_schema(self, bad_date: str) -> None:
+        approval = identity_approval()
+        approval["date"] = bad_date
+        found = [
+            (list(error.path), error.validator)
+            for error in validator().iter_errors(base_policy("identity", [approval]))
+        ]
+        assert found == [(["approvals", 0, "date"], "format")]
+
+    def test_pattern_alone_would_accept_the_impossible_date(self) -> None:
+        # Guards the reason for the change: without FORMAT_CHECKER the schema
+        # treats "format" as an annotation and 2026-99-99 slips through.
+        approval = identity_approval()
+        approval["date"] = "2026-99-99"
+        assert list(Draft202012Validator(schema()).iter_errors(base_policy("identity", [approval]))) == []
+
+    def test_validator_cli_rejects_impossible_date(self, tmp_path) -> None:
+        approvals = chain(PHASE_GATES["legal_approved"])
+        approvals[1] = {**approvals[1], "date": "2026-99-99"}
+        result = run_validator_cli(base_policy("legal_approved", approvals), tmp_path)
+        assert result.returncode == 1
+        assert "approvals/1/date: '2026-99-99' is not a 'date'" in result.stderr
+
+    def test_valid_dates_still_pass(self, tmp_path) -> None:
+        approval = identity_approval()
+        approval["date"] = "2028-02-29"  # leap day
+        assert errors(base_policy("identity", [approval])) == []
+        assert run_validator(base_policy("identity", [approval]), tmp_path) == 0
 
 
 class TestLicenceProvenance:

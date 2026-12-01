@@ -44,6 +44,10 @@
       "types": "./dist/src/cli/pibras-cli.d.ts",
       "default": "./dist/src/cli/pibras-cli.js"
     },
+    "./core": {
+      "types": "./dist/src/core.d.ts",
+      "default": "./dist/src/core.js"
+    },
     "./reference": {
       "types": "./dist/src/index.d.ts",
       "default": "./dist/src/index.js"
@@ -51,7 +55,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "pibras": "./src/cli/pibras-cli.ts"
+    "pibras": "./dist/src/cli/pibras-cli.js"
   },
   "files": [
     "dist/",
@@ -73,6 +77,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test:types": "node --experimental-strip-types --test tests/types/*.test.ts",
+    "test:coverage": "node --experimental-strip-types --experimental-test-coverage --test tests/types/*.test.ts",
+    "smoke:adoption": "node scripts/smoke_adoption.mjs",
     "test": "npm run typecheck && npm run test:types",
     "build": "tsc -p tsconfig.build.json",
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",

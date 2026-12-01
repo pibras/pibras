@@ -22,6 +22,34 @@ const STREET_TYPE_MAP: Record<string, string> = {
   largo: "largo",
 };
 
+/**
+ * Títulos abreviados que costumam abrir o nome do logradouro
+ * ("R. Dr. Arnaldo", "Av. Pres. Juscelino Kubitschek"). Só são expandidos na
+ * sequência inicial, logo após o tipo do logradouro, para não reescrever
+ * palavras no meio do nome.
+ */
+const STREET_TITLE_MAP: Record<string, string> = {
+  dr: "doutor",
+  dra: "doutora",
+  pres: "presidente",
+  eng: "engenheiro",
+  prof: "professor",
+  profa: "professora",
+  cel: "coronel",
+  gen: "general",
+  mal: "marechal",
+  ver: "vereador",
+  dep: "deputado",
+  sen: "senador",
+  brig: "brigadeiro",
+  alm: "almirante",
+  cap: "capitao",
+  ten: "tenente",
+  gov: "governador",
+  sto: "santo",
+  sta: "santa",
+};
+
 const NEIGHBORHOOD_ALIASES: Record<string, string> = {
   "jd europa": "jardim europa",
   "jd. europa": "jardim europa",
@@ -94,6 +122,15 @@ const UNIT_PREFIX_TOKENS: ReadonlySet<string> = new Set([
   "n", "no", "nr", "num", "numero",
 ]);
 
+/** Marcadores explícitos de unidade: o identificador vem logo depois deles. */
+const UNIT_MARKER_TOKENS: ReadonlySet<string> = new Set([
+  "apto", "apt", "ap", "apartamento", "unidade", "unid", "un", "sala", "sl",
+  "conj", "conjunto", "cj", "casa", "lote",
+]);
+
+/** Prefixos de número aceitos entre o marcador e o identificador ("Apto nº 71"). */
+const NUMBER_PREFIX_TOKENS: ReadonlySet<string> = new Set(["n", "no", "nr", "num", "numero"]);
+
 /** Prefixos que antecedem o identificador da torre/bloco. */
 const TOWER_PREFIX_TOKENS: ReadonlySet<string> = new Set([
   "torre", "bloco", "bl", "edificio", "ed", "predio", "tower", "block",
@@ -142,18 +179,35 @@ export function sanitizeString(val?: unknown): string {
 }
 
 /**
- * Normaliza prefixo de logradouro (Rua, Av, etc.).
+ * Consulta só chaves próprias do dicionário. `MAP["constructor"]` devolveria
+ * a função herdada de Object.prototype e a injetaria na chave normalizada.
+ */
+function ownLookup(map: Readonly<Record<string, string>>, key: string): string | undefined {
+  return Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
+/**
+ * Normaliza o tipo do logradouro (Rua, Av, etc.) e expande os títulos
+ * abreviados que abrem o nome ("R. Dr. Arnaldo" -> "rua doutor arnaldo").
  */
 export function normalizeStreetName(street?: unknown): string {
   const clean = sanitizeString(street);
   if (!clean) return "";
 
   const parts = clean.split(" ");
-  const firstWord = parts[0];
-  if (firstWord && STREET_TYPE_MAP[firstWord]) {
-    parts[0] = STREET_TYPE_MAP[firstWord] ?? firstWord;
+  const head: string[] = [];
+  let index = 0;
+  const streetType = ownLookup(STREET_TYPE_MAP, parts[0] ?? "");
+  if (streetType !== undefined) {
+    head.push(streetType);
+    index = 1;
   }
-  return parts.join(" ");
+  for (; index < parts.length - 1; index++) {
+    const title = ownLookup(STREET_TITLE_MAP, parts[index] ?? "");
+    if (title === undefined) break;
+    head.push(title);
+  }
+  return [...head, ...parts.slice(index)].join(" ");
 }
 
 /**
@@ -162,7 +216,7 @@ export function normalizeStreetName(street?: unknown): string {
 export function normalizeNeighborhood(neighborhood?: unknown): string {
   const clean = sanitizeString(neighborhood);
   if (!clean) return "";
-  return NEIGHBORHOOD_ALIASES[clean] ?? clean;
+  return ownLookup(NEIGHBORHOOD_ALIASES, clean) ?? clean;
 }
 
 /**
@@ -184,7 +238,7 @@ export function normalizeUF(val: unknown): string | null {
   const compact = clean.replace(/\s+/g, "").toUpperCase();
   if (compact.length === 2 && UF_SET.has(compact)) return compact;
   const withoutPrefix = clean.replace(/^estado (?:de |do |da )?/, "");
-  return UF_BY_STATE_NAME[withoutPrefix] ?? null;
+  return ownLookup(UF_BY_STATE_NAME, withoutPrefix) ?? null;
 }
 
 /**
@@ -211,29 +265,86 @@ function stripLeadingPrefixes(tokens: string[], prefixes: ReadonlySet<string>): 
   return tokens.slice(index);
 }
 
+function canonicalToken(token: string): string | null {
+  const canonical = token.replace(/^0+(?=\d)/, "");
+  return canonical.length > 0 ? canonical : null;
+}
+
+/** Token na posição `index`, com a letra isolada seguinte anexada ("71 a" -> "71a"). */
+function tokenWithLetterSuffix(tokens: readonly string[], index: number): string {
+  const token = tokens[index] ?? "";
+  const next = tokens[index + 1];
+  return /\d/.test(token) && next && /^[a-z]$/.test(next) ? token + next : token;
+}
+
+/**
+ * Remove cláusulas de torre/bloco ("torre 2", "bl b") e devolve o restante,
+ * mais os identificadores de torre removidos.
+ */
+function removeTowerClauses(tokens: readonly string[]): { rest: string[]; towers: string[] } {
+  const rest: string[] = [];
+  const towers: string[] = [];
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index] ?? "";
+    const next = tokens[index + 1];
+    if (TOWER_PREFIX_TOKENS.has(token) && next !== undefined) {
+      towers.push(next);
+      index++;
+      continue;
+    }
+    rest.push(token);
+  }
+  return { rest, towers };
+}
+
+/** Identificador logo após o primeiro marcador explícito ("apto 71" -> "71"). */
+function identifierAfterMarker(tokens: readonly string[]): string | null | undefined {
+  for (let index = 0; index < tokens.length; index++) {
+    if (!UNIT_MARKER_TOKENS.has(tokens[index] ?? "")) continue;
+    if (UNKNOWN_MARKERS.has(tokens.slice(index + 1).join(" "))) return null;
+    let cursor = index + 1;
+    while (cursor < tokens.length - 1 && NUMBER_PREFIX_TOKENS.has(tokens[cursor] ?? "")) cursor++;
+    const candidate = tokens[cursor];
+    if (candidate && !UNIT_MARKER_TOKENS.has(candidate) && !NUMBER_PREFIX_TOKENS.has(candidate)) {
+      return tokenWithLetterSuffix(tokens, cursor);
+    }
+  }
+  return undefined;
+}
+
 /**
  * Extrai o token canônico da unidade ("Apto 71" -> "71", "71-A" -> "71a",
  * "Cj. 402" -> "402"). Devolve null quando não há identificador reconhecível.
  * O mesmo token é produzido para qualquer fonte, o que estabiliza a chave de
  * deduplicação entre Kenlo, ZAP e CSV.
+ *
+ * Ordem de extração (R4-02):
+ * 1. cláusulas de torre/bloco ("Torre 2", "Bl. B") são removidas primeiro, para
+ *    que o número da torre nunca vire o número da unidade;
+ * 2. um marcador explícito (apto, ap, unidade, cj, sala, casa, lote...) vence;
+ * 3. sem marcador, um único token numérico é aceito; vários tokens numéricos
+ *    são ambíguos e devolvem null (a chave determinística não é gerada);
+ * 4. valor que é só uma cláusula de torre ("Bloco B") devolve o identificador
+ *    dela, como antes, porque o campo de origem é o da unidade.
  */
 export function normalizeUnitToken(val: unknown): string | null {
   const clean = sanitizeString(val);
   if (!clean || UNKNOWN_MARKERS.has(clean)) return null;
-  const rest = stripLeadingPrefixes(clean.split(" ").filter(Boolean), UNIT_PREFIX_TOKENS);
-  if (rest.length === 0) return null;
+  const { rest: remaining, towers } = removeTowerClauses(clean.split(" ").filter(Boolean));
 
-  const digitIndex = rest.findIndex((token) => /\d/.test(token));
-  let token: string;
-  if (digitIndex >= 0) {
-    token = rest[digitIndex] ?? "";
-    const next = rest[digitIndex + 1];
-    if (next && /^[a-z]$/.test(next)) token += next;
-  } else {
-    token = rest.join("");
+  const explicit = identifierAfterMarker(remaining);
+  if (explicit !== undefined) return explicit === null ? null : canonicalToken(explicit);
+
+  const rest = stripLeadingPrefixes(remaining, UNIT_PREFIX_TOKENS);
+  if (rest.length === 0) {
+    const onlyTower = remaining.length === 0 && towers.length === 1 ? towers[0] : undefined;
+    return onlyTower ? canonicalToken(onlyTower) : null;
   }
-  const canonical = token.replace(/^0+(?=\d)/, "");
-  return canonical.length > 0 ? canonical : null;
+
+  const digitIndexes = rest.flatMap((token, index) => (/\d/.test(token) ? [index] : []));
+  if (digitIndexes.length > 1) return null;
+  const [digitIndex] = digitIndexes;
+  return canonicalToken(digitIndex !== undefined ? tokenWithLetterSuffix(rest, digitIndex) : rest.join(""));
 }
 
 /** Extrai o token canônico de torre/bloco ("Torre A" -> "a", "Bl. 2" -> "2"). */
@@ -366,6 +477,52 @@ export function parseNormalizedAddressKey(key: unknown): AddressKeyParts | null 
 export function isSpecificAddressKey(key: unknown): boolean {
   const parts = parseNormalizedAddressKey(key);
   return parts !== null && parts.street.length > 0 && parts.number.length > 0;
+}
+
+/**
+ * Chave de localização sem bairro ("uf:cidade:logradouro:numero") derivada de
+ * uma chave normalizada de endereço. O bairro é sinal fraco: o ZAP costuma
+ * omiti-lo e as fontes divergem na grafia (R4-03). Devolve null quando faltam
+ * logradouro ou número.
+ */
+export function addressLocatorFromKey(key: unknown): string | null {
+  const parts = parseNormalizedAddressKey(key);
+  if (!parts || !parts.street || !parts.number) return null;
+  return `${parts.state}:${parts.city}:${parts.street}:${parts.number}`;
+}
+
+/** Chave de localização sem bairro para um endereço; null sem logradouro/número. */
+export function buildAddressLocatorKey(addr?: Address | null | undefined): string | null {
+  return addressLocatorFromKey(buildNormalizedAddressKey(addr));
+}
+
+export interface UnitDedupeKeyParts {
+  address: AddressKeyParts;
+  tower: string;
+  unit: string;
+}
+
+/** Decompõe uma dedupe_key "unit:<endereço>:t:<torre>:u:<unidade>"; null para outros formatos. */
+export function parseUnitDedupeKey(key: unknown): UnitDedupeKeyParts | null {
+  if (!isMatchableDedupeKey(key) || !key.startsWith("unit:")) return null;
+  const trimmed = key.trim();
+  const towerMarker = trimmed.lastIndexOf(":t:");
+  const unitMarker = trimmed.lastIndexOf(":u:");
+  const address = parseNormalizedAddressKey(trimmed.slice("unit:".length, towerMarker));
+  if (!address) return null;
+  return { address, tower: trimmed.slice(towerMarker + 3, unitMarker), unit: trimmed.slice(unitMarker + 3) };
+}
+
+/**
+ * Forma da dedupe_key sem o segmento de bairro, para casar a mesma unidade
+ * quando uma fonte omite o bairro. Devolve null para chaves de matrícula ou
+ * não casáveis.
+ */
+export function dedupeKeyWithoutNeighborhood(key: unknown): string | null {
+  const parts = parseUnitDedupeKey(key);
+  if (!parts) return null;
+  const { country, state, city, street, number } = parts.address;
+  return `unit:${country}:${state}:${city}:${street}:${number}:t:${parts.tower}:u:${parts.unit}`;
 }
 
 /**

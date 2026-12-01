@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { SourceSystem, RecordState } from "../../types/mbras.ts";
+import { computePayloadDigest } from "./raw-receiver.ts";
 
 export type DLQErrorCode =
   | "SCHEMA_VALIDATION_ERROR"
@@ -37,14 +38,24 @@ export class DLQTransitionError extends Error {
   }
 }
 
+export type DeadLetterPayload = Record<string, unknown> | Array<Record<string, unknown>> | string;
+
 export interface DeadLetterRecord {
   id: string;
   source_system: SourceSystem;
   source_record_id: string | null;
   sync_batch_id: string | null;
-  raw_payload: Record<string, unknown> | Array<Record<string, unknown>> | string;
+  /**
+   * Payload com campos pessoais redigidos (R4-12). O original é recuperável
+   * pelo digest no RawStore. Vira null nas transições terminais
+   * (resolved/dropped): a quarentena não retém dado após encerrar.
+   */
+  raw_payload: DeadLetterPayload | null;
+  /** SHA-256 do payload original (antes da redação). */
+  raw_payload_sha256: string;
   error_code: DLQErrorCode;
   error_message: string;
+  /** Stack (com PII redigida) para uso interno; omitido por toSafeJSON. */
   error_stack: string | null;
   retry_count: number;
   max_retries: number;
@@ -61,7 +72,7 @@ export interface DLQEnqueueInput {
   source_system: SourceSystem;
   source_record_id?: string | null | undefined;
   sync_batch_id?: string | null | undefined;
-  raw_payload: Record<string, unknown> | Array<Record<string, unknown>> | string;
+  raw_payload: DeadLetterPayload;
   error_code: DLQErrorCode;
   error: Error | string;
   /**
@@ -81,19 +92,89 @@ export interface BackoffOptions {
   now?: Date | undefined;
 }
 
+/** Registro serializável para logs, CLI e APIs: sem `error_stack`. */
+export type SafeDeadLetterRecord = Omit<DeadLetterRecord, "error_stack">;
+
 const MAX_ERROR_MESSAGE_LENGTH = 2000;
+const MAX_REDACTION_DEPTH = 32;
+
+export const REDACTED_VALUE = "[REDACTED]";
+
+/** Segmentos de nome de campo que indicam dado pessoal ou credencial. */
+const PII_KEY_SEGMENTS: ReadonlySet<string> = new Set([
+  "cpf", "cnpj", "rg", "email", "phone", "telefone", "celular", "whatsapp", "owner", "owners",
+  "proprietario", "proprietarios", "password", "senha", "token", "secret",
+]);
+
+/** Prefixos de grupos de contato ("contact_email", "contato", "contactInfo"). */
+const PII_KEY_PREFIXES: readonly string[] = ["contact", "contato"];
+
+/** CPF, CNPJ, e-mail e telefone em texto livre (mensagens de erro, linhas CSV, XML). */
+const PII_TEXT_PATTERNS: readonly RegExp[] = [
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+  /\b\d{2}\.?\d{3}\.?\d{3}\/\d{4}-?\d{2}\b/g,
+  /\b\d{3}\.?\d{3}\.?\d{3}-\d{2}\b/g,
+  /\b(?:\d{11}|\d{14})\b/g,
+  /(?:\+?55[\s-]?)?(?:\(\d{2}\)\s?|\b\d{2}[\s-])?\b9?\d{4}[-\s]\d{4}\b/g,
+];
+
+/** "contactEmail" / "tax-id" -> segmentos minúsculos ["contact", "email"] / ["tax", "id"]. */
+function keySegments(key: string): string[] {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/** Indica se o nome do campo denota dado pessoal ou credencial. */
+export function isPiiFieldName(key: string): boolean {
+  const segments = keySegments(key);
+  if (segments.length === 0) return false;
+  if (segments.join("_") === "tax_id" || segments.join("") === "taxid") return true;
+  if (PII_KEY_PREFIXES.some((prefix) => segments[0]?.startsWith(prefix))) return true;
+  return segments.some((segment) => PII_KEY_SEGMENTS.has(segment));
+}
+
+/** Redige CPF, CNPJ, e-mail e telefone em texto livre. */
+export function redactPiiText(text: string): string {
+  return PII_TEXT_PATTERNS.reduce((current, pattern) => current.replace(pattern, REDACTED_VALUE), text);
+}
+
+/**
+ * Cópia do payload com dados pessoais redigidos: o valor inteiro de campos
+ * pessoais (cpf, cnpj, tax_id, email, phone, whatsapp, owner(s), contact_*,
+ * password, token...) vira "[REDACTED]", e padrões de CPF/CNPJ/e-mail/telefone
+ * são removidos de qualquer texto. Nunca altera o objeto de entrada.
+ */
+export function redactPii<T>(value: T): T {
+  return redactValue(value, 0) as T;
+}
+
+function redactValue(value: unknown, depth: number): unknown {
+  if (typeof value === "string") return redactPiiText(value);
+  if (value === null || typeof value !== "object") return value;
+  if (depth >= MAX_REDACTION_DEPTH) return REDACTED_VALUE;
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, depth + 1));
+  const output: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    output[key] = isPiiFieldName(key) ? REDACTED_VALUE : redactValue(item, depth + 1);
+  }
+  return output;
+}
 
 function describeError(error: unknown): string {
   let message: string;
   if (typeof error === "string") message = error;
   else if (error instanceof Error) message = error.message;
   else message = String(error);
-  const trimmed = message.trim();
+  const trimmed = redactPiiText(message.trim());
   return trimmed.length > 0 ? trimmed.slice(0, MAX_ERROR_MESSAGE_LENGTH) : "(empty error message)";
 }
 
 function errorStack(error: unknown): string | null {
-  return error instanceof Error && typeof error.stack === "string" ? error.stack : null;
+  return error instanceof Error && typeof error.stack === "string" ? redactPiiText(error.stack) : null;
 }
 
 export class DeadLetterQueue {
@@ -148,7 +229,8 @@ export class DeadLetterQueue {
       source_system: input.source_system,
       source_record_id: input.source_record_id ?? null,
       sync_batch_id: input.sync_batch_id ?? null,
-      raw_payload: input.raw_payload,
+      raw_payload: redactPii(input.raw_payload),
+      raw_payload_sha256: computePayloadDigest(input.raw_payload),
       error_code: input.error_code,
       error_message: describeError(input.error),
       error_stack: errorStack(input.error),
@@ -191,6 +273,8 @@ export class DeadLetterQueue {
 
       return {
         ...record,
+        // Encerrado como dropped, o payload deixa a quarentena.
+        raw_payload: isExhausted ? null : record.raw_payload,
         retry_count: nextCount,
         error_code: errorCode,
         error_message: describeError(newError),
@@ -201,9 +285,10 @@ export class DeadLetterQueue {
       };
     }
 
-    // Sucesso no retry
+    // Sucesso no retry: o payload deixa a quarentena (o digest permanece).
     return {
       ...record,
+      raw_payload: null,
       retry_count: nextCount,
       status: "resolved",
       record_state: "active",
@@ -211,6 +296,19 @@ export class DeadLetterQueue {
       next_retry_at: null,
       resolution_notes: "Successfully processed on retry attempt",
       updated_at: now,
+    };
+  }
+
+  /**
+   * Visão segura para logs, CLI e respostas de API: sem `error_stack` e com
+   * payload e mensagem redigidos (reaplica a redação para registros antigos).
+   */
+  public static toSafeJSON(record: DeadLetterRecord): SafeDeadLetterRecord {
+    const { error_stack: _omitted, ...rest } = record;
+    return {
+      ...rest,
+      raw_payload: rest.raw_payload === null ? null : redactPii(rest.raw_payload),
+      error_message: redactPiiText(rest.error_message),
     };
   }
 }
