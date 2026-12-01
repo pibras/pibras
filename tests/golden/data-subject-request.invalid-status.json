@@ -1,0 +1,21 @@
+{
+  "id": "data-subject-request-invalid-status",
+  "schema_ref": "#/$defs/DataSubjectRequest",
+  "expected_result": "invalid",
+  "expected_error": "schema $.status: 'closed' is not one of",
+  "reason": "DSAR status must come from the closed LGPD lifecycle enum; 'closed' is not a lifecycle state. Every other field is valid, so the failure is isolated to status.",
+  "payload": {
+    "id": "a1b2c3d4-0001-4a5b-8c6d-000000000001",
+    "tenant_id": "33333333-3333-4333-8333-333333333333",
+    "party_id": "55555555-5555-4555-8555-555555555555",
+    "request_type": "access",
+    "status": "closed",
+    "requested_at": "2026-06-19T12:00:00Z",
+    "due_at": "2026-07-04T12:00:00Z",
+    "fulfilled_at": null,
+    "legal_basis": "legitimate_interest",
+    "processing_purpose": "portfolio_management",
+    "audit_log_ref": null,
+    "notes": "Status fora do ciclo de vida LGPD."
+  }
+}

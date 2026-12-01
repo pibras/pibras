@@ -1,11 +1,11 @@
 {
   "id": "9b2e7c84-1d3a-4f6b-8a21-7c0f5e9d4a11",
-  "code": "MB18495",
+  "code": "EX18495",
   "external_ids": [
     {
-      "namespace": "mbras",
+      "namespace": "example",
       "key": "property_code",
-      "value": "MB18495"
+      "value": "EX18495"
     }
   ],
   "unit_id": "3f1c9a02-5e44-4b7c-9d18-2a6b8e0f1c33",
@@ -55,16 +55,16 @@
     "off_market_potential": 85,
     "demand_notes": "Demanda consistente por coberturas 4 suítes no Itaim nos últimos 12 meses.",
     "last_computed_at": "2026-06-17T22:00:00Z",
-    "computed_by": "hermes",
+    "computed_by": "agent",
     "confidence": 78
   },
   "provenance": {
-    "source_system": "mbras_internal",
-    "source_record_id": "MB18495",
+    "source_system": "manual",
+    "source_record_id": "EX18495",
     "trust_tier": 2,
     "ingested_at": "2026-05-02T09:30:00Z",
     "ingested_by": "curadoria",
-    "sync_batch_id": "11111111-2222-3333-4444-555555555555"
+    "sync_batch_id": "3c9f1e5a-7b2d-4e8f-9a6c-1d5b7e3f2a90"
   },
   "audit": {
     "created_at": "2026-05-02T09:30:00Z",

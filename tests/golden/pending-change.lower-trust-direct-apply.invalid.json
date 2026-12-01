@@ -1,0 +1,24 @@
+{
+  "id": "lower-trust-source-direct-apply-rejected",
+  "entity_type": "property",
+  "entity_id": "9b2e7c84-1d3a-4f6b-8a21-7c0f5e9d4a11",
+  "current_snapshot": {
+    "asking_price": {
+      "amount": 1750000000,
+      "currency": "BRL"
+    },
+    "trust_tier": 2
+  },
+  "proposed": {
+    "asking_price": {
+      "amount": 1500000000,
+      "currency": "BRL"
+    }
+  },
+  "source_system": "xml_generic",
+  "trust_tier": 5,
+  "expected_state": "direct_apply",
+  "expected_result": "invalid",
+  "expected_error": "would overwrite directly; the write must become a pending_change",
+  "reason": "A tier-5 XML feed claiming to overwrite a tier-2 internal price directly. The survivorship executor must reject the claimed outcome."
+}

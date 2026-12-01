@@ -9,9 +9,10 @@
 | Efeito sobre o PIBRAS Core | Nenhum |
 | Conformidade | Autodeclaração de cobertura; sem certificação |
 | Versão | 0.1-draft |
-| Data | 2026-08-20 |
+| Data | 2026-08-20 (metadados revisados em 2026-12-01) |
+| Base normativa | PIBRAS v0.2, aceito via [PIBRAS-RFC-001](../rfcs/accepted-001-v0.2-reconciliation.md) em 2026-08-21. A RFC promoveu o core v0.2, **não** este perfil, que continua draft. |
 | Revisores | Nenhum registrado |
-| Licença | Pendente de aprovação jurídica |
+| Licença | CC BY 4.0 (texto de documentação), conforme a licença dual do projeto (`Apache-2.0 AND CC-BY-4.0`) adotada em 2026-08-23. Ver [`licenses/APPLICABILITY.md`](../../licenses/APPLICABILITY.md). |
 
 ## 1. Aplicabilidade
 

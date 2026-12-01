@@ -14,6 +14,8 @@ export interface FieldAuthorityRule {
 /**
  * Default PIBRAS Field Authority Matrix.
  * Defines per-field, per-entity write authority.
+ * `manual` (edição humana interna) tem a mesma autoridade de `mbras_internal`:
+ * ambos resolvem para o mesmo trust tier em raw-receiver.ts.
  * Lower trust tier systems attempting to write protected fields
  * will have their changes routed through the fallback_action.
  */
@@ -22,56 +24,58 @@ export const DEFAULT_AUTHORITY_MATRIX: FieldAuthorityRule[] = [
   {
     entity_type: "property",
     field_path: "asking_price",
-    authority_systems: ["mbras_internal", "twenty_crm"],
+    authority_systems: ["mbras_internal", "manual", "twenty_crm"],
     fallback_action: "manual_approval",
   },
   {
     entity_type: "property",
     field_path: "asking_price_amount",
-    authority_systems: ["mbras_internal", "twenty_crm"],
+    authority_systems: ["mbras_internal", "manual", "twenty_crm"],
     fallback_action: "manual_approval",
   },
   {
     entity_type: "property",
     field_path: "min_accepted_price",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "never_overwrite",
   },
   {
     entity_type: "property",
     field_path: "min_accepted_price_amount",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "never_overwrite",
   },
   {
     entity_type: "property",
     field_path: "property_status",
-    authority_systems: ["mbras_internal", "twenty_crm"],
+    authority_systems: ["mbras_internal", "manual", "twenty_crm"],
     fallback_action: "pending_change",
   },
   {
     entity_type: "property",
     field_path: "exclusive",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "pending_change",
   },
   {
     entity_type: "property",
     field_path: "exclusivity_until",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "pending_change",
   },
-  // headline and summary: any system at tier <= 4 can write
+  // headline and summary: any system at tier <= 4 can write. The arbitrator
+  // still applies the Golden Rule against per-field provenance, so an
+  // authorized lower-trust source cannot overwrite curated text.
   {
     entity_type: "property",
     field_path: "headline",
-    authority_systems: ["mbras_internal", "twenty_crm", "kenlo", "vista", "jetimob", "imobzi", "tecimob", "orulo"],
+    authority_systems: ["mbras_internal", "manual", "twenty_crm", "kenlo", "vista", "jetimob", "imobzi", "tecimob", "orulo"],
     fallback_action: "pending_change",
   },
   {
     entity_type: "property",
     field_path: "summary",
-    authority_systems: ["mbras_internal", "twenty_crm", "kenlo", "vista", "jetimob", "imobzi", "tecimob", "orulo"],
+    authority_systems: ["mbras_internal", "manual", "twenty_crm", "kenlo", "vista", "jetimob", "imobzi", "tecimob", "orulo"],
     fallback_action: "pending_change",
   },
 
@@ -79,19 +83,19 @@ export const DEFAULT_AUTHORITY_MATRIX: FieldAuthorityRule[] = [
   {
     entity_type: "unit",
     field_path: "usable_area_m2",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "pending_change",
   },
   {
     entity_type: "unit",
     field_path: "total_area_m2",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "pending_change",
   },
   {
     entity_type: "unit",
     field_path: "matricula",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "pending_change",
   },
 
@@ -99,19 +103,19 @@ export const DEFAULT_AUTHORITY_MATRIX: FieldAuthorityRule[] = [
   {
     entity_type: "*",
     field_path: "address",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "pending_change",
   },
   {
     entity_type: "*",
     field_path: "addr_street",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "pending_change",
   },
   {
     entity_type: "*",
     field_path: "addr_number",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "pending_change",
   },
 
@@ -119,37 +123,37 @@ export const DEFAULT_AUTHORITY_MATRIX: FieldAuthorityRule[] = [
   {
     entity_type: "party",
     field_path: "tax_id",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "never_overwrite",
   },
   {
     entity_type: "party",
     field_path: "name",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "pending_change",
   },
   {
     entity_type: "party",
     field_path: "email",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "pending_change",
   },
   {
     entity_type: "party",
     field_path: "phone",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "pending_change",
   },
   {
     entity_type: "owner",
     field_path: "tax_id",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "never_overwrite",
   },
   {
     entity_type: "owner",
     field_path: "name",
-    authority_systems: ["mbras_internal"],
+    authority_systems: ["mbras_internal", "manual"],
     fallback_action: "pending_change",
   },
 ];

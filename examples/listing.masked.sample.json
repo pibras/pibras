@@ -1,0 +1,38 @@
+{
+  "id": "5d0c3b7e-8a14-4f2e-b6d9-1c7a2e4f9b30",
+  "property_id": "9b2e7c84-1d3a-4f6b-8a21-7c0f5e9d4a11",
+  "channel_id": "e1a7c3d9-4b26-4f80-9a5e-7d3b1c0f6a42",
+  "locale": "pt-BR",
+  "transaction_type": "sale",
+  "title_public": "Cobertura duplex com vista permanente — 4 suítes",
+  "title_internal": "EX18495 — cobertura duplex (canal site institucional)",
+  "description_public": "Cobertura duplex de 740 m² com quatro suítes, living com pé-direito duplo e seis vagas. Localização aproximada; endereço e valor informados sob consulta.",
+  "description_internal": "Visitas somente com agendamento prévio e acompanhamento do corretor responsável.",
+  "price_display": "on_request",
+  "address_display": "approximate",
+  "media_selection": [
+    "4c8e1a6f-2b93-4d07-8e5a-6f1c3b9d2a74",
+    "7a2d5f9c-1e64-4b38-9c07-3d8b6e1f4a25"
+  ],
+  "listing_status": "published",
+  "exposure_level": "public",
+  "published_at": "2026-06-20T12:00:00Z",
+  "expires_at": "2027-06-30T23:59:59Z",
+  "external_listing_id": null,
+  "external_url": "https://imobiliaria.example/imoveis/EX18495",
+  "provenance": {
+    "source_system": "manual",
+    "source_record_id": "EX18495",
+    "trust_tier": 2,
+    "ingested_at": "2026-06-20T12:00:00Z",
+    "ingested_by": "curadoria"
+  },
+  "audit": {
+    "created_at": "2026-06-20T12:00:00Z",
+    "updated_at": "2026-06-20T12:00:00Z",
+    "created_by": "curadoria",
+    "updated_by": "curadoria",
+    "version": 1,
+    "record_state": "active"
+  }
+}

@@ -1,17 +1,35 @@
 openapi: 3.1.0
 info:
   title: PIBRAS Reference API
-  version: 0.2-draft
-  summary: API mínima de referência para implementações compatíveis com PIBRAS.
-  description: >
-    Este contrato define a superfície mínima esperada para uma implementação
-    compatível: leitura de unidades, imóveis, listings, política de exposição
-    e catálogo de casos de conformidade. É um contrato de referência; não
-    implementa um servidor de autenticação, mas exige portador (bearer) em
-    todas as operações e erros padronizados 400/401/403/404.
+  version: 0.2.0
+  summary: Contrato de API do padrão PIBRAS v0.2 e rotas operacionais do servidor de referência.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+  description: |
+    Este documento descreve DUAS superfícies, separadas explicitamente pela
+    extensão `x-pibras-surface` de cada operação e pela tag correspondente.
+
+    **1. Superfície normativa de recursos** (`x-pibras-surface: normative`):
+    `/units`, `/properties`, `/listings`, `/privacy/*` e `/conformance/cases`.
+    É o que uma implementação compatível com PIBRAS v0.2 deve servir, sob o
+    servidor `https://api.pibras.org/v0` (URL ilustrativa). Erros usam
+    `Error {code, message}`; credencial portadora ausente ou inválida -> 401;
+    credencial válida sem permissão pela ExposurePolicy -> 403. Leituras
+    públicas usam as projeções minimizadas `PropertyPublic`/`UnitPublic`;
+    `Property`/`Unit` completos são internos e exigem autorização. O servidor
+    de referência deste repositório ainda NÃO implementa esta superfície.
+
+    **2. Rotas operacionais de referência** (`x-pibras-surface:
+    operational-reference`): `/health` e `/api/v1/*`, implementadas por
+    `src/api/server.ts` (`npm run serve`, `http://127.0.0.1:3000`). Não são
+    normativas; documentam o que o código serve hoje e são conferidas contra o
+    código por `scripts/validate_openapi.py`. Envelope `{success, data}` /
+    `{success: false, error}`; credencial ausente -> 401; credencial inválida
+    ou servidor sem `PIBRAS_API_TOKEN` -> 403; JSON inválido hoje resulta em 500.
 servers:
   - url: https://api.pibras.org/v0
-    description: URL ilustrativa para implementações de referência.
+    description: URL ilustrativa da superfície normativa.
 tags:
   - name: Units
   - name: Properties
@@ -19,6 +37,8 @@ tags:
   - name: ExposurePolicy
   - name: Conformance
   - name: PrivacyOperations
+  - name: ReferenceOperations
+    description: Rotas operacionais do servidor de referência (não normativas).
 security:
   - bearerAuth: []
 paths:
@@ -26,7 +46,9 @@ paths:
     get:
       tags: [Units]
       operationId: getUnit
-      summary: Recupera uma unidade física durável.
+      x-pibras-surface: normative
+      summary: Recupera uma unidade física durável (registro interno completo).
+      description: Inclui matrícula e chaves de dedupe; exige papel autorizado pela ExposurePolicy (403 caso contrário). Para leitura pública use getPublicUnit.
       parameters:
         - $ref: "#/components/parameters/UnitId"
       responses:
@@ -40,11 +62,36 @@ paths:
           $ref: "#/components/responses/ForbiddenResponse"
         "404":
           $ref: "#/components/responses/ErrorResponse"
+  /units/{unit_id}/public:
+    get:
+      tags: [Units]
+      operationId: getPublicUnit
+      x-pibras-surface: normative
+      summary: Recupera a projeção pública minimizada de uma unidade.
+      parameters:
+        - $ref: "#/components/parameters/UnitId"
+      responses:
+        "200":
+          description: Unidade sem matrícula, dedupe, rua/número, torre/andar ou coordenadas exatas.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UnitPublic"
+        "400":
+          $ref: "#/components/responses/BadRequestResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "403":
+          $ref: "#/components/responses/ForbiddenResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
   /properties/{property_id}:
     get:
       tags: [Properties]
       operationId: getProperty
-      summary: Recupera um ciclo comercial de imóvel.
+      x-pibras-surface: normative
+      summary: Recupera um ciclo comercial de imóvel (registro interno completo).
+      description: Inclui min_accepted_price, owners e intelligence; exige papel autorizado pela ExposurePolicy (403 caso contrário). Para leitura pública use getPublicProperty.
       parameters:
         - $ref: "#/components/parameters/PropertyId"
       responses:
@@ -58,10 +105,35 @@ paths:
           $ref: "#/components/responses/ForbiddenResponse"
         "404":
           $ref: "#/components/responses/ErrorResponse"
+  /properties/{property_id}/public:
+    get:
+      tags: [Properties]
+      operationId: getPublicProperty
+      x-pibras-surface: normative
+      summary: Recupera a linha do limite público minimizado property_public.
+      description: 404 quando o imóvel não tem listing público publicado em canal público ativo (fail-closed).
+      parameters:
+        - $ref: "#/components/parameters/PropertyId"
+      responses:
+        "200":
+          description: Linha de property_public (mesmas colunas e mascaramento da view).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PropertyPublic"
+        "400":
+          $ref: "#/components/responses/BadRequestResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "403":
+          $ref: "#/components/responses/ForbiddenResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
   /listings/{listing_id}:
     get:
       tags: [Listings]
       operationId: getListing
+      x-pibras-surface: normative
       summary: Recupera uma exposição por canal.
       parameters:
         - $ref: "#/components/parameters/ListingId"
@@ -80,6 +152,7 @@ paths:
     get:
       tags: [ExposurePolicy]
       operationId: getPropertyExposurePolicy
+      x-pibras-surface: normative
       summary: Recupera a política de exposição vigente para um imóvel.
       parameters:
         - $ref: "#/components/parameters/PropertyId"
@@ -98,6 +171,7 @@ paths:
     get:
       tags: [Conformance]
       operationId: listConformanceCases
+      x-pibras-surface: normative
       summary: Lista os casos golden que uma implementação compatível deve executar.
       responses:
         "200":
@@ -116,7 +190,13 @@ paths:
     post:
       tags: [PrivacyOperations]
       operationId: decideSharing
+      x-pibras-surface: normative
       summary: Avalia previamente um compartilhamento e aplica default-deny.
+      description: >
+        O chamador envia apenas referências; parceiro, finalidade, avaliação
+        de base legal e allowlist são resolvidos no estado do servidor, nunca
+        aceitos do cliente como evidência. A resposta segue PolicyDecision
+        (allow, deny, mask, needs_approval) com reason_codes e applied_rule_ids.
       requestBody:
         required: true
         content:
@@ -125,7 +205,7 @@ paths:
               $ref: "#/components/schemas/SharingDecisionRequest"
       responses:
         "200":
-          description: Decisão reproduzível, vinculada à finalidade e à allowlist avaliadas.
+          description: Decisão reproduzível, vinculada à finalidade e à versão de allowlist avaliadas.
           content:
             application/json:
               schema:
@@ -140,7 +220,13 @@ paths:
     post:
       tags: [PrivacyOperations]
       operationId: appendSharingEvent
+      x-pibras-surface: normative
       summary: Registra no ledger um compartilhamento efetivamente realizado.
+      description: >
+        Ledger append-only. (tenant_id, correlation_id) é idempotente: reenvio
+        com o mesmo par devolve 409. O banco rejeita (422) eventos sem lastro:
+        tenant divergente, allowlist não ativa/vigente, avaliação não aprovada
+        ou shared_fields fora da allowlist.
       requestBody:
         required: true
         content:
@@ -160,11 +246,17 @@ paths:
           $ref: "#/components/responses/UnauthorizedResponse"
         "403":
           $ref: "#/components/responses/ForbiddenResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+        "422":
+          $ref: "#/components/responses/GovernanceViolationResponse"
   /privacy/dsar-propagations:
     post:
       tags: [PrivacyOperations]
       operationId: propagateDataSubjectRequest
+      x-pibras-surface: normative
       summary: Registra e acompanha a propagação de uma solicitação do titular.
+      description: (data_subject_request_id, partner_relationship_id) é único; repetição devolve 409.
       requestBody:
         required: true
         content:
@@ -184,6 +276,322 @@ paths:
           $ref: "#/components/responses/UnauthorizedResponse"
         "403":
           $ref: "#/components/responses/ForbiddenResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+  /health:
+    servers:
+      - url: http://127.0.0.1:3000
+        description: Servidor de referência local (src/api/server.ts).
+    get:
+      tags: [ReferenceOperations]
+      operationId: getHealth
+      x-pibras-surface: operational-reference
+      summary: Liveness probe pública do servidor de referência.
+      security: []
+      responses:
+        "200":
+          description: Servidor no ar.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+  /api/v1/ingest/raw:
+    servers:
+      - url: http://127.0.0.1:3000
+        description: Servidor de referência local (src/api/server.ts).
+    post:
+      tags: [ReferenceOperations]
+      operationId: ingestRaw
+      x-pibras-surface: operational-reference
+      summary: Recebe payload bruto e devolve o recibo de ingestão (RawReceiver).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RawIngestionPayload"
+      responses:
+        "201":
+          $ref: "#/components/responses/OperationalSuccessResponse"
+        "401":
+          $ref: "#/components/responses/OperationalUnauthorizedResponse"
+        "403":
+          $ref: "#/components/responses/OperationalForbiddenResponse"
+        "500":
+          $ref: "#/components/responses/OperationalErrorResponse"
+  /api/v1/ingest/csv-row:
+    servers:
+      - url: http://127.0.0.1:3000
+        description: Servidor de referência local (src/api/server.ts).
+    post:
+      tags: [ReferenceOperations]
+      operationId: ingestCsvRow
+      x-pibras-surface: operational-reference
+      summary: Mapeia uma linha de planilha para entidades canônicas (GenericCSVMapper).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [row]
+              properties:
+                row:
+                  type: object
+                batch_id:
+                  type: string
+      responses:
+        "201":
+          $ref: "#/components/responses/OperationalSuccessResponse"
+        "401":
+          $ref: "#/components/responses/OperationalUnauthorizedResponse"
+        "403":
+          $ref: "#/components/responses/OperationalForbiddenResponse"
+        "500":
+          $ref: "#/components/responses/OperationalErrorResponse"
+  /api/v1/ingest/kenlo:
+    servers:
+      - url: http://127.0.0.1:3000
+        description: Servidor de referência local (src/api/server.ts).
+    post:
+      tags: [ReferenceOperations]
+      operationId: ingestKenlo
+      x-pibras-surface: operational-reference
+      summary: Mapeia um webhook Kenlo para entidades canônicas (KenloMapper).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: KenloRawPayload (src/ingestion/mappers/kenlo-mapper.ts).
+      responses:
+        "201":
+          $ref: "#/components/responses/OperationalSuccessResponse"
+        "401":
+          $ref: "#/components/responses/OperationalUnauthorizedResponse"
+        "403":
+          $ref: "#/components/responses/OperationalForbiddenResponse"
+        "500":
+          $ref: "#/components/responses/OperationalErrorResponse"
+  /api/v1/ingest/zap-xml:
+    servers:
+      - url: http://127.0.0.1:3000
+        description: Servidor de referência local (src/api/server.ts).
+    post:
+      tags: [ReferenceOperations]
+      operationId: ingestZapXml
+      x-pibras-surface: operational-reference
+      summary: Mapeia um item de feed XML ZAP para entidades canônicas (ZapXMLMapper).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [xml_item]
+              properties:
+                xml_item:
+                  type: string
+                batch_id:
+                  type: string
+      responses:
+        "201":
+          $ref: "#/components/responses/OperationalSuccessResponse"
+        "401":
+          $ref: "#/components/responses/OperationalUnauthorizedResponse"
+        "403":
+          $ref: "#/components/responses/OperationalForbiddenResponse"
+        "500":
+          $ref: "#/components/responses/OperationalErrorResponse"
+  /api/v1/dedupe/match:
+    servers:
+      - url: http://127.0.0.1:3000
+        description: Servidor de referência local (src/api/server.ts).
+    post:
+      tags: [ReferenceOperations]
+      operationId: matchUnit
+      x-pibras-surface: operational-reference
+      summary: Compara uma Unit recebida com o inventário (UnitMatcher).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [incoming_unit]
+              properties:
+                incoming_unit:
+                  $ref: "#/components/schemas/Unit"
+                existing_inventory:
+                  type: array
+                  items:
+                    type: object
+                    description: UnitMatchCandidate (src/dedupe/matcher.ts).
+      responses:
+        "200":
+          $ref: "#/components/responses/OperationalSuccessResponse"
+        "401":
+          $ref: "#/components/responses/OperationalUnauthorizedResponse"
+        "403":
+          $ref: "#/components/responses/OperationalForbiddenResponse"
+        "500":
+          $ref: "#/components/responses/OperationalErrorResponse"
+  /api/v1/survivorship/arbitrate:
+    servers:
+      - url: http://127.0.0.1:3000
+        description: Servidor de referência local (src/api/server.ts).
+    post:
+      tags: [ReferenceOperations]
+      operationId: arbitrateSurvivorship
+      x-pibras-surface: operational-reference
+      summary: Arbitra sobrevivência de campos por trust tier (SurvivorshipArbitrator).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [entity_type, incoming_data, incoming_source, incoming_trust_tier]
+              description: ArbitrationInput (src/survivorship/arbitrator.ts).
+              properties:
+                entity_type:
+                  type: string
+                  enum: [property, unit, building, party]
+                incoming_data:
+                  type: object
+                incoming_source:
+                  $ref: "./schema/mbras.schema.json#/$defs/SourceSystem"
+                incoming_trust_tier:
+                  type: integer
+                  minimum: 1
+                  maximum: 6
+      responses:
+        "200":
+          $ref: "#/components/responses/OperationalSuccessResponse"
+        "401":
+          $ref: "#/components/responses/OperationalUnauthorizedResponse"
+        "403":
+          $ref: "#/components/responses/OperationalForbiddenResponse"
+        "500":
+          $ref: "#/components/responses/OperationalErrorResponse"
+  /api/v1/policy/project:
+    servers:
+      - url: http://127.0.0.1:3000
+        description: Servidor de referência local (src/api/server.ts).
+    post:
+      tags: [ReferenceOperations]
+      operationId: projectForChannel
+      x-pibras-surface: operational-reference
+      summary: Projeta um imóvel para um canal aplicando a ExposurePolicy (ExposurePolicyEvaluator).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [property, policy, channel_type, caller_role]
+              properties:
+                property:
+                  $ref: "#/components/schemas/Property"
+                unit:
+                  $ref: "#/components/schemas/Unit"
+                media_assets:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/MediaAsset"
+                policy:
+                  $ref: "#/components/schemas/ExposurePolicy"
+                channel_type:
+                  type: string
+                  enum: [website, portal, crm, broker_network, paid_ad]
+                caller_role:
+                  type: string
+      responses:
+        "200":
+          $ref: "#/components/responses/OperationalSuccessResponse"
+        "401":
+          $ref: "#/components/responses/OperationalUnauthorizedResponse"
+        "403":
+          $ref: "#/components/responses/OperationalForbiddenResponse"
+        "500":
+          $ref: "#/components/responses/OperationalErrorResponse"
+  /api/v1/crm/twenty/from:
+    servers:
+      - url: http://127.0.0.1:3000
+        description: Servidor de referência local (src/api/server.ts).
+    post:
+      tags: [ReferenceOperations]
+      operationId: syncFromTwentyCrm
+      x-pibras-surface: operational-reference
+      summary: Converte um payload do Twenty CRM em mudanças canônicas (TwentyCRMSync).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [payload]
+              properties:
+                payload:
+                  type: object
+                  description: TwentyCRMPropertyPayload (src/distribution/twenty-crm-sync.ts).
+                currentProperty:
+                  oneOf:
+                    - $ref: "#/components/schemas/Property"
+                    - type: "null"
+                currentUnit:
+                  oneOf:
+                    - $ref: "#/components/schemas/Unit"
+                    - type: "null"
+      responses:
+        "200":
+          $ref: "#/components/responses/OperationalSuccessResponse"
+        "401":
+          $ref: "#/components/responses/OperationalUnauthorizedResponse"
+        "403":
+          $ref: "#/components/responses/OperationalForbiddenResponse"
+        "500":
+          $ref: "#/components/responses/OperationalErrorResponse"
+  /api/v1/feeds/portal:
+    servers:
+      - url: http://127.0.0.1:3000
+        description: Servidor de referência local (src/api/server.ts).
+    post:
+      tags: [ReferenceOperations]
+      operationId: generatePortalFeed
+      x-pibras-surface: operational-reference
+      summary: Gera feed XML de portal (PortalXMLGenerator), formato pibras ou zap.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  items:
+                    type: object
+                    description: FeedItemInput (src/distribution/portal-xml-generator.ts).
+                format:
+                  type: string
+                  enum: [zap, pibras]
+                  default: pibras
+      responses:
+        "200":
+          description: Documento XML do feed.
+          content:
+            application/xml:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/OperationalUnauthorizedResponse"
+        "403":
+          $ref: "#/components/responses/OperationalForbiddenResponse"
+        "500":
+          $ref: "#/components/responses/OperationalErrorResponse"
 components:
   securitySchemes:
     bearerAuth:
@@ -191,9 +599,10 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: >
-        Token portador exigido em todas as operações. Requisições sem
-        credencial recebem 401; credenciais sem permissão de exposição
-        recebem 403.
+        Token portador exigido em todas as operações, exceto /health.
+        Superfície normativa: credencial ausente ou inválida -> 401; sem
+        permissão de exposição -> 403. Rotas operacionais de referência:
+        credencial ausente -> 401; credencial inválida -> 403.
   parameters:
     UnitId:
       name: unit_id
@@ -222,12 +631,20 @@ components:
   schemas:
     Unit:
       $ref: "./schema/mbras.schema.json#/$defs/Unit"
+    UnitPublic:
+      $ref: "./schema/mbras.schema.json#/$defs/UnitPublic"
     Property:
       $ref: "./schema/mbras.schema.json#/$defs/Property"
+    PropertyPublic:
+      $ref: "./schema/mbras.schema.json#/$defs/PropertyPublic"
     Listing:
       $ref: "./schema/mbras.schema.json#/$defs/Listing"
+    MediaAsset:
+      $ref: "./schema/mbras.schema.json#/$defs/MediaAsset"
     ExposurePolicy:
       $ref: "./schema/mbras.schema.json#/$defs/ExposurePolicy"
+    PolicyDecision:
+      $ref: "./schema/mbras.schema.json#/$defs/PolicyDecision"
     ConformanceTestCase:
       $ref: "./schema/mbras.schema.json#/$defs/ConformanceTestCase"
     ProcessingPurpose:
@@ -245,24 +662,45 @@ components:
     SharingDecisionRequest:
       type: object
       additionalProperties: false
-      required: [purpose, legal_basis_assessment, partner_relationship, field_allowlist]
+      description: Somente referências; o servidor resolve o estado de governança.
+      required: [tenant_id, partner_relationship_id, processing_purpose_id, field_allowlist_id, requested_fields]
       properties:
-        purpose:
-          $ref: "#/components/schemas/ProcessingPurpose"
-        legal_basis_assessment:
-          $ref: "#/components/schemas/LegalBasisAssessment"
-        partner_relationship:
-          $ref: "#/components/schemas/PartnerRelationship"
-        field_allowlist:
-          $ref: "#/components/schemas/FieldAllowlist"
+        tenant_id:
+          type: string
+          format: uuid
+        partner_relationship_id:
+          type: string
+          format: uuid
+        processing_purpose_id:
+          type: string
+          format: uuid
+        legal_basis_assessment_id:
+          type: string
+          format: uuid
+          description: Opcional; ausente = avaliação aprovada vigente da finalidade.
+        field_allowlist_id:
+          type: string
+          format: uuid
+        field_allowlist_version:
+          type: integer
+          minimum: 1
+          description: Opcional; ausente = versão active vigente.
+        requested_fields:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            minLength: 1
+        record_count:
+          type: integer
+          minimum: 0
     SharingDecisionResponse:
       type: object
       additionalProperties: false
-      required: [decision, evaluated_at, reason_codes]
+      required: [decision, evaluated_at, reason_codes, applied_rule_ids]
       properties:
         decision:
-          type: string
-          enum: [allow, deny]
+          $ref: "#/components/schemas/PolicyDecision"
         evaluated_at:
           type: string
           format: date-time
@@ -270,6 +708,33 @@ components:
           type: array
           items:
             type: string
+        applied_rule_ids:
+          type: array
+          description: Regras (allowlist, política, avaliação) que determinaram a decisão; vazio só quando decide o default-deny.
+          items:
+            type: string
+        allowed_fields:
+          type: array
+          items:
+            type: string
+        masked_fields:
+          type: array
+          description: Campos liberados apenas com transformação (decision = mask).
+          items:
+            type: string
+        denied_fields:
+          type: array
+          items:
+            type: string
+        approval_request_ref:
+          type: ["string", "null"]
+          description: Preenchido quando decision = needs_approval.
+        field_allowlist_version:
+          type: integer
+          minimum: 1
+        legal_basis_assessment_id:
+          type: string
+          format: uuid
     Error:
       type: object
       additionalProperties: false
@@ -278,6 +743,57 @@ components:
         code:
           type: string
         message:
+          type: string
+    HealthStatus:
+      type: object
+      required: [status, version, timestamp]
+      properties:
+        status:
+          type: string
+          const: ok
+        version:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+    RawIngestionPayload:
+      type: object
+      required: [source_system, payload]
+      description: RawIngestionPayload (src/ingestion/raw-receiver.ts).
+      properties:
+        source_system:
+          $ref: "./schema/mbras.schema.json#/$defs/SourceSystem"
+        source_record_id:
+          type: ["string", "null"]
+        source_url:
+          type: ["string", "null"]
+        payload:
+          oneOf:
+            - type: object
+            - type: array
+              items:
+                type: object
+        ingested_by:
+          type: ["string", "null"]
+        sync_batch_id:
+          type: ["string", "null"]
+    OperationalSuccess:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          const: true
+        data:
+          description: Resultado do componente invocado (formato definido em src/).
+    OperationalError:
+      type: object
+      required: [success, error]
+      properties:
+        success:
+          const: false
+        error:
+          type: string
+        path:
           type: string
   examples:
     MissingAuthError:
@@ -295,15 +811,35 @@ components:
       value:
         code: invalid_path_parameter
         message: O identificador informado não é um UUID válido.
+    DuplicateCorrelationError:
+      summary: Reenvio com o mesmo (tenant_id, correlation_id).
+      value:
+        code: duplicate_correlation_id
+        message: Já existe um registro com este correlation_id para o tenant.
+    GovernanceViolationError:
+      summary: Evento sem lastro de governança.
+      value:
+        code: governance_violation
+        message: shared_fields fora da allowlist ativa e vigente.
+    OperationalMissingAuth:
+      summary: Rota operacional sem credencial.
+      value:
+        success: false
+        error: Missing bearer credential
+    OperationalInvalidAuth:
+      summary: Rota operacional com credencial inválida.
+      value:
+        success: false
+        error: Invalid bearer credential
   responses:
     UnitResponse:
-      description: Unidade física durável.
+      description: Unidade física durável (registro interno).
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/Unit"
     PropertyResponse:
-      description: Ciclo comercial de imóvel.
+      description: Ciclo comercial de imóvel (registro interno).
       content:
         application/json:
           schema:
@@ -321,7 +857,7 @@ components:
           schema:
             $ref: "#/components/schemas/ExposurePolicy"
     BadRequestResponse:
-      description: Parâmetro de caminho inválido (formato UUID exigido).
+      description: Parâmetro de caminho ou corpo inválido.
       content:
         application/json:
           schema:
@@ -347,9 +883,65 @@ components:
           examples:
             policyDenied:
               $ref: "#/components/examples/PolicyDeniedError"
+    ConflictResponse:
+      description: Registro idempotente já existente (chave única de negócio).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            duplicateCorrelation:
+              $ref: "#/components/examples/DuplicateCorrelationError"
+    GovernanceViolationResponse:
+      description: Payload válido, mas sem lastro de governança no estado do servidor.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            governanceViolation:
+              $ref: "#/components/examples/GovernanceViolationError"
     ErrorResponse:
       description: Erro padronizado da API.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    OperationalSuccessResponse:
+      description: Envelope de sucesso do servidor de referência.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OperationalSuccess"
+    OperationalUnauthorizedResponse:
+      description: Credencial portadora ausente (WWW-Authenticate Bearer).
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OperationalError"
+          examples:
+            missingAuth:
+              $ref: "#/components/examples/OperationalMissingAuth"
+    OperationalForbiddenResponse:
+      description: Credencial inválida ou servidor sem PIBRAS_API_TOKEN configurado.
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OperationalError"
+          examples:
+            invalidAuth:
+              $ref: "#/components/examples/OperationalInvalidAuth"
+    OperationalErrorResponse:
+      description: Falha não tratada (inclui JSON inválido no corpo, comportamento atual do servidor).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OperationalError"

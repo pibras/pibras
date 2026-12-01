@@ -1,9 +1,11 @@
 /**
  * Padrão PIBRAS de Dados Imobiliários — Modelo Canônico
- * Schemas Zod + tipos TypeScript inferidos. Versão 0.1.0 (2026-06-18).
+ * Schemas Zod + tipos TypeScript inferidos. Versão 0.2.0 (2026-12-01).
  *
- * Fonte de verdade: docs/PROPERTY-STANDARD-v0.1.md
- * Mantenha em paralelo com schema/mbras.schema.json e db/schema.sql.
+ * Fonte de verdade: docs/PIBRAS-STANDARD-v0.2.md (contrato formal: schema/mbras.schema.json).
+ * Mantenha em paralelo com schema/mbras.schema.json e db/schema.sql; a deriva de
+ * enums, campos, obrigatoriedade, Money e x-pii é barrada por
+ * scripts/check_deep_contract_parity.py.
  *
  *   npm i zod
  *
@@ -72,12 +74,14 @@ export const ImportSourceType = z.enum(["api", "csv", "excel", "xml", "database_
 export const ImportBatchStatus = z.enum(["draft", "mapping", "validating", "reviewing", "imported", "failed", "cancelled"]);
 export const AuditChangeType = z.enum(["insert", "update", "delete"]);
 export const LegalBasisType = z.enum(["consent", "legal_obligation", "public_policy", "research", "contract", "judicial_exercise", "life_protection", "health_protection", "legitimate_interest", "credit_protection"]);
-export const AssessmentStatus = z.enum(["draft", "approved", "rejected", "expired"]);
+export const AssessmentStatus = z.enum(["draft", "approved", "rejected", "expired", "revoked"]);
 export const PartnerRole = z.enum(["operator", "independent_controller", "joint_controller"]);
 export const AllowlistStatus = z.enum(["draft", "active", "suspended", "retired"]);
+export const AllowlistTransformation = z.enum(["none", "mask", "tokenize", "truncate", "aggregate"]);
 export const SharingEventStatus = z.enum(["authorized", "delivered", "failed", "blocked"]);
-export const DSARPropagationStatus = z.enum(["pending", "sent", "acknowledged", "fulfilled", "failed"]);
-export const AutomatedDecisionOutcome = z.enum(["approved", "denied", "routed", "flagged", "no_effect"]);
+export const SharingDirection = z.enum(["hub_to_spoke", "spoke_to_hub"]);
+export const DSARPropagationStatus = z.enum(["pending", "sent", "acknowledged", "fulfilled", "failed", "not_applicable"]);
+export const AutomatedDecisionOutcome = z.enum(["approved", "denied", "ranked", "routed", "flagged", "no_effect", "other"]);
 export const AutomatedReviewStatus = z.enum(["not_requested", "requested", "under_review", "completed"]);
 export const LegacyQualificationStatus = z.enum(["draft", "reviewing", "approved", "rejected", "quarantined", "imported"]);
 
@@ -100,9 +104,12 @@ const uuid = z.string().uuid();
 const datetime = z.string().datetime({ offset: true });
 const dateOnly = z.string().date();
 
-/** Dinheiro: amount em centavos. Ex.: R$ 17.500.000,00 -> { amount: 1750000000, currency: "BRL" } */
+/**
+ * Dinheiro: amount em centavos. Ex.: R$ 17.500.000,00 -> { amount: 1750000000, currency: "BRL" }
+ * Nunca negativo; teto = Number.MAX_SAFE_INTEGER (mesmo maximum do JSON Schema).
+ */
 export const Money = z.object({
-  amount: z.number().int(),
+  amount: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
   currency: Currency,
 }).strict();
 
@@ -357,6 +364,9 @@ export const Party = z.object({
   phone: z.string().nullish(),
   whatsapp: z.string().nullish(),
   address: Address.optional(),
+  preferred_contact: z.string().nullish(),
+  marketing_consent: z.boolean().optional(), // ausente = sem consentimento (DEFAULT false do DDL)
+  notes: z.string().nullish(),
   legal_basis: z.string().nullish(),
   processing_purpose: z.string().nullish(),
   retention_policy_id: uuid.nullish(),
@@ -365,6 +375,7 @@ export const Party = z.object({
   audit: AuditStamp,
 }).strict();
 
+/** XOR unit_id/property_id, como o oneOf do JSON Schema e o CHECK num_nonnulls do DDL. */
 export const Ownership = z.object({
   id: uuid,
   party_id: uuid,
@@ -377,7 +388,15 @@ export const Ownership = z.object({
   ends_at: dateOnly.nullish(),
   provenance: Provenance,
   audit: AuditStamp,
-}).strict();
+}).strict()
+  .refine((o) => (o.unit_id != null) !== (o.property_id != null), {
+    message: "Ownership exige exatamente um de unit_id ou property_id",
+    path: ["unit_id"],
+  })
+  .refine((o) => o.starts_at == null || o.ends_at == null || o.ends_at >= o.starts_at, {
+    message: "ends_at deve ser maior ou igual a starts_at",
+    path: ["ends_at"],
+  });
 
 export const Broker = z.object({
   id: uuid,
@@ -400,12 +419,21 @@ export const PublicationChannel = z.object({
   active: z.boolean(),
 }).strict();
 
+const MEDIA_SCOPE_LINK = {
+  building: "building_id",
+  unit: "unit_id",
+  property: "property_id",
+  listing: "listing_id",
+} as const;
+
+/** Cada escopo exige o próprio vínculo (espelha o allOf do JSON Schema e o CHECK de media_asset). */
 export const MediaAsset = z.object({
   id: uuid,
   scope: z.enum(["building", "unit", "property", "listing"]),
   building_id: uuid.nullish(),
   unit_id: uuid.nullish(),
   property_id: uuid.nullish(),
+  listing_id: uuid.nullish(), // obrigatório quando scope = listing
   media_type: MediaType,
   media_role: MediaRole,
   url: z.string().url(),
@@ -422,7 +450,11 @@ export const MediaAsset = z.object({
   ai_tags: z.array(z.string()).default([]),
   provenance: Provenance,
   audit: AuditStamp,
-}).strict();
+}).strict()
+  .refine((m) => m[MEDIA_SCOPE_LINK[m.scope]] != null, {
+    message: "MediaAsset exige o vínculo correspondente ao scope (building_id, unit_id, property_id ou listing_id)",
+    path: ["scope"],
+  });
 
 export const Document = z.object({
   id: uuid,
@@ -492,7 +524,15 @@ export const DataSubjectRequest = z.object({
   resolution_action: RetentionAction.nullish(),
   affected_record_ids: z.array(uuid).default([]),
   notes: z.string().nullish(),
-}).strict();
+}).strict()
+  .refine((r) => Date.parse(r.due_at) >= Date.parse(r.requested_at), {
+    message: "due_at deve ser maior ou igual a requested_at",
+    path: ["due_at"],
+  })
+  .refine((r) => r.status !== "fulfilled" || r.fulfilled_at != null, {
+    message: "status fulfilled exige fulfilled_at",
+    path: ["fulfilled_at"],
+  });
 
 export const RetentionPolicy = z.object({
   id: uuid,
@@ -573,11 +613,14 @@ export const ProcessingPurpose = z.object({
   data_categories: z.array(z.string()).min(1),
   retention_policy_id: uuid.nullish(),
   owner_role: z.string().min(1),
+  owner_user_id: uuid.nullish(),
+  compatible_with_original_purpose: z.boolean().optional(), // ausente = false (DEFAULT do DDL)
   active: z.boolean(),
   created_at: datetime,
   updated_at: datetime,
 }).strict();
 
+/** legitimate_interest exige LIA; revoked_at só com status revoked (CHECKs do DDL). */
 export const LegalBasisAssessment = z.object({
   id: uuid,
   tenant_id: uuid,
@@ -588,10 +631,23 @@ export const LegalBasisAssessment = z.object({
   safeguards: z.array(z.string()),
   evidence_ref: z.string().nullish(),
   assessed_by: z.string().min(1),
+  balancing_test_ref: z.string().min(1).nullish(),
+  transparency_notice_ref: z.string().nullish(),
+  approved_by: z.string().nullish(),
   assessed_at: datetime,
   expires_at: datetime.nullish(),
+  revoked_at: datetime.nullish(),
+  created_at: datetime.optional(),
   updated_at: datetime,
-}).strict();
+}).strict()
+  .refine((a) => a.legal_basis !== "legitimate_interest" || a.balancing_test_ref != null, {
+    message: "legitimate_interest exige balancing_test_ref",
+    path: ["balancing_test_ref"],
+  })
+  .refine((a) => a.revoked_at == null || a.status === "revoked", {
+    message: "revoked_at exige status revoked",
+    path: ["revoked_at"],
+  });
 
 export const PartnerRelationship = z.object({
   id: uuid,
@@ -602,26 +658,43 @@ export const PartnerRelationship = z.object({
   dpa_ref: z.string().min(1),
   valid_from: dateOnly,
   valid_until: dateOnly.nullish(),
-  dsar_contact_ref: z.string().nullish(),
+  dsar_contact_ref: z.string().min(1),
+  retention_period_days: z.number().int().min(0).nullish(),
   active: z.boolean(),
   created_at: datetime,
   updated_at: datetime,
 }).strict();
 
+export const FieldAllowlistItem = z.object({
+  field_path: z.string().min(1),
+  required: z.boolean().default(false),
+  transformation: AllowlistTransformation.nullish(),
+  justification: z.string().nullish(),
+}).strict();
+
+/** Uma versão de allowlist; active exige aprovação registrada. */
 export const FieldAllowlist = z.object({
   id: uuid,
   partner_relationship_id: uuid,
   processing_purpose_id: uuid,
+  tenant_id: uuid.optional(),
+  name: z.string().min(1).optional(), // ausente = "default" (DEFAULT do DDL)
+  legal_basis_assessment_id: uuid.nullish(),
   version: z.number().int().min(1),
   allowed_fields: z.array(z.string().min(1)).min(1),
   status: AllowlistStatus,
+  items: z.array(FieldAllowlistItem).optional(),
   approved_by: z.string().nullish(),
   approved_at: datetime.nullish(),
   effective_from: datetime,
   effective_until: datetime.nullish(),
   created_at: datetime,
   updated_at: datetime,
-}).strict();
+}).strict()
+  .refine((a) => a.status !== "active" || (a.approved_by != null && a.approved_at != null), {
+    message: "allowlist active exige approved_by e approved_at",
+    path: ["status"],
+  });
 
 /** Ledger sem payload: registra apenas referências, campos e digest técnico. */
 export const SharingEvent = z.object({
@@ -636,15 +709,30 @@ export const SharingEvent = z.object({
   record_count: z.number().int().min(0),
   payload_digest: z.string().min(1),
   status: SharingEventStatus,
+  direction: SharingDirection.optional(), // ausente = hub_to_spoke (DEFAULT do DDL)
+  subject_ref_hash: z.string().min(1).nullish(),
   correlation_id: z.string().min(1),
   occurred_at: datetime,
   failure_code: z.string().nullish(),
-}).strict();
+}).strict()
+  .refine((e) => e.status !== "failed" || e.failure_code != null, {
+    message: "status failed exige failure_code",
+    path: ["failure_code"],
+  });
 
+const DSAR_STATUS_STAMP = {
+  sent: "sent_at",
+  acknowledged: "acknowledged_at",
+  fulfilled: "fulfilled_at",
+  failed: "failure_code",
+} as const;
+
+/** Cada status terminal exige o seu carimbo (CHECKs de dsar_propagation). */
 export const DSARPropagation = z.object({
   id: uuid,
   data_subject_request_id: uuid,
   partner_relationship_id: uuid,
+  sharing_event_id: uuid.nullish(),
   status: DSARPropagationStatus,
   action: RetentionAction,
   sent_at: datetime.nullish(),
@@ -652,9 +740,15 @@ export const DSARPropagation = z.object({
   fulfilled_at: datetime.nullish(),
   due_at: datetime,
   evidence_ref: z.string().nullish(),
+  external_reference: z.string().nullish(),
   failure_code: z.string().nullish(),
+  created_at: datetime.optional(),
   updated_at: datetime,
-}).strict();
+}).strict()
+  .refine((p) => !(p.status in DSAR_STATUS_STAMP) || p[DSAR_STATUS_STAMP[p.status as keyof typeof DSAR_STATUS_STAMP]] != null, {
+    message: "status de DSARPropagation exige o carimbo correspondente (sent_at, acknowledged_at, fulfilled_at ou failure_code)",
+    path: ["status"],
+  });
 
 export const AutomatedDecisionRecord = z.object({
   id: uuid,
@@ -684,12 +778,26 @@ export const LegacyImportQualification = z.object({
   suppression_applied: z.boolean(),
   wave_number: z.number().int().min(1),
   record_count: z.number().int().min(0),
+  qualified_rows: z.number().int().min(0).optional(), // ausente = 0 (DEFAULT do DDL)
+  rejected_rows: z.number().int().min(0).optional(), // ausente = 0 (DEFAULT do DDL)
   status: LegacyQualificationStatus,
   evidence_ref: z.string().nullish(),
   assessed_by: z.string().min(1),
+  approved_by: z.string().nullish(),
+  approved_at: datetime.nullish(),
+  notes: z.string().nullish(),
   assessed_at: datetime,
+  created_at: datetime.optional(),
   updated_at: datetime,
-}).strict();
+}).strict()
+  .refine((q) => q.status !== "approved" || (q.origin_verified && q.purpose_compatible && q.suppression_applied), {
+    message: "status approved exige origin_verified, purpose_compatible e suppression_applied",
+    path: ["status"],
+  })
+  .refine((q) => (q.qualified_rows ?? 0) + (q.rejected_rows ?? 0) <= q.record_count, {
+    message: "qualified_rows + rejected_rows não pode exceder record_count",
+    path: ["record_count"],
+  });
 
 export const ConformanceTestCase = z.object({
   id: z.string(),
@@ -707,8 +815,8 @@ export const Neighborhood = z.object({
   city: z.string().nullish(),
   state: z.string().length(2).nullish(),
   zone: z.string().nullish(),
-  centroid_lat: z.number().nullish(),
-  centroid_lng: z.number().nullish(),
+  centroid_lat: z.number().min(-90).max(90).nullish(),
+  centroid_lng: z.number().min(-180).max(180).nullish(),
   polygon: z.unknown().nullish(), // GeoJSON Polygon
   demand_index: z.number().nullish(),
   avg_price_m2: Money.optional(),
@@ -717,6 +825,59 @@ export const Neighborhood = z.object({
 export const Geography = Neighborhood.extend({
   geography_type: GeographyType,
   parent_id: uuid.nullish(),
+}).strict();
+
+/* ------------------------------------------------------------------ *
+ * Projeções públicas minimizadas (leitura pública; ver property_public)
+ * ------------------------------------------------------------------ */
+
+/** Linha de property_public: as mesmas 24 colunas da view, sem PII nem matrícula. */
+export const PropertyPublic = z.object({
+  id: uuid,
+  code: z.string().nullable(),
+  transaction_type: TransactionType,
+  property_status: PropertyStatus,
+  availability: Availability.nullable(),
+  asking_price_amount: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable(),
+  asking_price_currency: Currency.nullable(),
+  property_type: PropertyType,
+  usable_area_m2: z.number().min(0).nullable(),
+  total_area_m2: z.number().min(0).nullable(),
+  bedrooms: z.number().int().min(0).nullable(),
+  suites: z.number().int().min(0).nullable(),
+  bathrooms: z.number().int().min(0).nullable(),
+  parking_spaces: z.number().int().min(0).nullable(),
+  sun_orientation: SunOrientation.nullable(),
+  view_type: z.string().nullable(),
+  city: z.string().nullable(),
+  state: z.string().length(2).nullable(),
+  neighborhood_id: uuid.nullable(),
+  latitude_approx: z.number().min(-90).max(90).nullable(), // 2 casas decimais (~1 km)
+  longitude_approx: z.number().min(-180).max(180).nullable(),
+  building_name: z.string().nullable(),
+  amenities: z.array(z.string()).nullable(),
+  updated_at: datetime,
+}).strict();
+
+/** Unit sem matrícula, chaves de dedupe, rua/número, torre/andar ou coordenadas exatas. */
+export const UnitPublic = z.object({
+  id: uuid,
+  property_type: PropertyType,
+  usable_area_m2: z.number().min(0).nullish(),
+  total_area_m2: z.number().min(0).nullish(),
+  lot_area_m2: z.number().min(0).nullish(),
+  bedrooms: z.number().int().min(0).nullish(),
+  suites: z.number().int().min(0).nullish(),
+  bathrooms: z.number().int().min(0).nullish(),
+  parking_spaces: z.number().int().min(0).nullish(),
+  sun_orientation: SunOrientation.nullish(),
+  view_type: z.string().nullish(),
+  features: z.array(z.string()).default([]),
+  city: z.string().nullish(),
+  state: z.string().length(2).nullish(),
+  neighborhood_id: uuid.nullish(),
+  latitude_approx: z.number().min(-90).max(90).nullish(),
+  longitude_approx: z.number().min(-180).max(180).nullish(),
 }).strict();
 
 /* ------------------------------------------------------------------ *
@@ -756,6 +917,7 @@ export type ProcessingPurpose = z.infer<typeof ProcessingPurpose>;
 export type LegalBasisAssessment = z.infer<typeof LegalBasisAssessment>;
 export type PartnerRelationship = z.infer<typeof PartnerRelationship>;
 export type FieldAllowlist = z.infer<typeof FieldAllowlist>;
+export type FieldAllowlistItem = z.infer<typeof FieldAllowlistItem>;
 export type SharingEvent = z.infer<typeof SharingEvent>;
 export type DSARPropagation = z.infer<typeof DSARPropagation>;
 export type AutomatedDecisionRecord = z.infer<typeof AutomatedDecisionRecord>;
@@ -763,6 +925,8 @@ export type LegacyImportQualification = z.infer<typeof LegacyImportQualification
 export type ConformanceTestCase = z.infer<typeof ConformanceTestCase>;
 export type Neighborhood = z.infer<typeof Neighborhood>;
 export type Geography = z.infer<typeof Geography>;
+export type PropertyPublic = z.infer<typeof PropertyPublic>;
+export type UnitPublic = z.infer<typeof UnitPublic>;
 export type PropertyOwnerLink = z.infer<typeof PropertyOwnerLink>;
 export type PropertyBrokerLink = z.infer<typeof PropertyBrokerLink>;
 export type SourceSystem = z.infer<typeof SourceSystem>;
@@ -797,5 +961,16 @@ export type PolicyDecision = z.infer<typeof PolicyDecision>;
 export type PolicyResourceType = z.infer<typeof PolicyResourceType>;
 export type DedupeReviewState = z.infer<typeof DedupeReviewState>;
 export type RetentionAction = z.infer<typeof RetentionAction>;
+export type LegalBasisType = z.infer<typeof LegalBasisType>;
+export type AssessmentStatus = z.infer<typeof AssessmentStatus>;
+export type PartnerRole = z.infer<typeof PartnerRole>;
+export type AllowlistStatus = z.infer<typeof AllowlistStatus>;
+export type AllowlistTransformation = z.infer<typeof AllowlistTransformation>;
+export type SharingEventStatus = z.infer<typeof SharingEventStatus>;
+export type SharingDirection = z.infer<typeof SharingDirection>;
+export type DSARPropagationStatus = z.infer<typeof DSARPropagationStatus>;
+export type AutomatedDecisionOutcome = z.infer<typeof AutomatedDecisionOutcome>;
+export type AutomatedReviewStatus = z.infer<typeof AutomatedReviewStatus>;
+export type LegacyQualificationStatus = z.infer<typeof LegacyQualificationStatus>;
 export type TrustTier = z.infer<typeof TrustTier>;
 

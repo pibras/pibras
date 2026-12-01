@@ -1,51 +1,103 @@
 # Licence Applicability Map
 
-> **Status:** **ADOPTED 2026-08-23** — owner-approved at the `legal` gate
-> (`governance/release-policy.yaml`, phase `legal_approved`). The root
-> `LICENSE` now carries the dual-licence notice; the verbatim texts live at
-> `LICENSE-CODE` (Apache-2.0) and `LICENSE-DOCS` (CC BY 4.0). All three ⚠️
-> boundary cases below were resolved as staged (Apache-2.0).
+> **Status:** **ADOPTED 2026-08-23**. The split was approved by the owner at
+> the `legal` gate (`governance/release-policy.yaml`, phase
+> `legal_approved`), which was a maintainer session approval and not an
+> external legal opinion (see `GOVERNANCE.md`). The root `LICENSE` carries
+> the dual-licence notice and names the licensor. The verbatim texts live at
+> `LICENSE-CODE` (Apache-2.0) and `LICENSE-DOCS` (CC BY 4.0).
+>
+> **Revision 2026-12-01:** path rules rewritten as an ordered, non-overlapping
+> list (see "Changes in the 2026-12-01 revision"). The revision is **pending
+> owner ratification** in the PR that introduces it.
 
-## Recommended split (from the LICENSE placeholder)
+## Adopted split
 
 | Licence | Covers |
 |---|---|
-| Apache-2.0 | Code, schemas, SDKs, validators — technical artifacts |
+| Apache-2.0 | Code, schemas, SDKs, validators, tests, and other technical artifacts |
 | CC BY 4.0 | Documentation and specification text |
 
-## Path mapping
+Licensor for both: **PIBRAS Maintainers / IBVI** (see root `LICENSE`).
 
-| Paths | Licence | Rationale |
+## Path rules
+
+Rules are evaluated **top to bottom; the first matching rule wins**. Every
+tracked file matches exactly one rule. Paths are relative to the repository
+root, and `**` matches any depth.
+
+| # | Paths | Licence | Rationale |
+|---|---|---|---|
+| 1 | `LICENSE-CODE`, `licenses/Apache-2.0.txt` | n/a (verbatim third-party text) | Apache License 2.0 text, reproduced unchanged. Not relicensed by this project. |
+| 2 | `LICENSE-DOCS`, `licenses/CC-BY-4.0.txt` | n/a (verbatim third-party text) | CC BY 4.0 legal code, reproduced unchanged. Not relicensed by this project. |
+| 3 | `LICENSE` | n/a (licence notice) | The project's licence notice itself. |
+| 4 | `licenses/**` (remaining: `APPLICABILITY.md`, `PROVENANCE.json`) | Apache-2.0 | Licensing metadata. Owner resolution of 2026-08-23 (`licenses/**` → Apache-2.0), now excluding the verbatim texts of rules 1–2. |
+| 5 | `governance/**` | Apache-2.0 | Machine-validated policy metadata. Owner resolution of 2026-08-23. |
+| 6 | `tests/**` (all file types, including `tests/README.md` and any `*.md` under `tests/`) | Apache-2.0 | Executable conformance corpus and test code. Owner resolution of 2026-08-23 for `tests/golden/`. |
+| 7 | `examples/**` | Apache-2.0 | Conformance examples. Owner resolution of 2026-08-23. |
+| 8 | `schema/**`, `types/**`, `db/**`, `src/**`, `scripts/**` | Apache-2.0 | Schemas, types, DDL, reference implementation, validators. |
+| 9 | `openapi.yaml` | Apache-2.0 | Machine-readable contract. Owner resolution of 2026-08-23. |
+| 10 | `.github/**`, `.omo/**`, `.gitignore`, `.npmrc`, `.python-version`, `.secrets.baseline`, `pyproject.toml`, `uv.lock`, `package.json`, `package-lock.json`, `tsconfig.json` | Apache-2.0 | CI, tracked evidence manifests, tooling configuration and manifests. |
+| 11 | `AGENTS.md` | Apache-2.0 | Instructions for automation tools: configuration, not specification prose. |
+| 12 | `mappings/**/*.md` | CC BY 4.0 | Mapping guides (prose). |
+| 13 | `mappings/**` (any other file type) | Apache-2.0 | Executable or machine-readable mapping artifacts. |
+| 14 | `docs/**` (all files, including `docs/VERSIONING.md`, `docs/rfcs/`, `docs/migrations/`, `docs/plans/`) | CC BY 4.0 | Normative and informative documentation. |
+| 15 | Root `*.md` not matched above (`README.md`, `GOVERNANCE.md`, `RFC_PROCESS.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, `MAINTAINERS.md`) | CC BY 4.0 | Project documentation. |
+| 16 | Any other tracked file (catch-all) | Apache-2.0 | Default for technical artifacts. A file that reaches this rule must be called out in review, and this map updated (`CONTRIBUTING.md`, maintainer checklist item 6). |
+
+⚠️ **Open boundary case, pending the external legal opinion:** code samples
+inside CC BY 4.0 documents, such as the SQL in `docs/migrations/`. Until it is
+resolved, they follow the licence of the containing document (CC BY 4.0). No
+additional Apache-2.0 grant is made for them.
+
+## Changes in the 2026-12-01 revision
+
+| Change | Before | After |
 |---|---|---|
-| `schema/*.json` | Apache-2.0 | Explicitly named as Apache-covered in the LICENSE placeholder ("schemas"). |
-| `types/`, `db/`, `scripts/`, `tests/`, CI configs, manifests (`pyproject.toml`, `uv.lock`, `package.json`, `package-lock.json`) | Apache-2.0 | Executable code, DDL, validators, tooling. |
-| `examples/`, `tests/golden/` | Apache-2.0 ⚠️ | Executable conformance corpus — treated as technical artifacts, not prose. Boundary case; confirm at adoption. |
-| `docs/**` (all `.md`), root `*.md` (`README.md`, `GOVERNANCE.md`, `RFC_PROCESS.md`, `VERSIONING.md`), `mappings/*.md` | CC BY 4.0 | Documentation and normative prose. |
-| `openapi.yaml` | Apache-2.0 ⚠️ | Machine-readable contract sitting beside `mbras.schema.json`; grouped with schemas rather than read as prose. Boundary case; the placeholder's "specification text" wording could also be read as CC BY 4.0. Confirm at adoption. |
-| `governance/*.yaml`, `licenses/**` | Apache-2.0 ⚠️ | Policy/tooling metadata. Boundary case; confirm at adoption. |
-| `LICENSE`, `LICENSE-CODE` (on adoption), `LICENSE-DOCS` (on adoption) | n/a | Licence texts themselves carry no copyright grant from this project. |
+| Evaluation order | Unordered table with overlapping rows | First match wins, catch-all last |
+| Licence texts | `licenses/**` (Apache-2.0) and `LICENSE*` (n/a) overlapped for the texts | Rules 1–2 separate the verbatim texts (n/a) from licensing metadata (rule 4) |
+| `tests/**/*.md` | Matched both `tests/` (Apache-2.0) and `*.md` (CC BY 4.0) | Apache-2.0 (rule 6) |
+| `AGENTS.md` | Implicitly CC BY 4.0 as a root `*.md` | Apache-2.0 (rule 11) |
+| `VERSIONING.md` | Listed as a root file | Correct path `docs/VERSIONING.md` (rule 14) |
+| `mappings/` non-Markdown files | Not covered | Apache-2.0 (rule 13) |
+| `src/**`, `.github/**`, `.omo/**`, root dotfiles | Implicit | Explicit (rules 8, 10) |
+| New root community files | — | CC BY 4.0 (rule 15) |
 
-⚠️ = boundary judgment flagged during staging; **all three were confirmed as
-Apache-2.0 by the owner at adoption (2026-08-23)**.
+The 2026-08-23 owner resolutions for `openapi.yaml`, `examples/`,
+`tests/golden/`, `governance/*.yaml` and `licenses/**` are preserved.
 
-## Adoption record
+## Adoption record (2026-08-23)
 
-The staged adoption procedure was executed on 2026-08-23:
-
-1. Owner approved the split and the three ⚠️ boundary resolutions.
-2. Root `LICENSE` replaced with the dual-licence notice; texts copied
-   verbatim to `LICENSE-CODE` and `LICENSE-DOCS` (hashes match
-   `PROVENANCE.json`).
-3. Legal-gate approval appended to `governance/release-policy.yaml`;
-   `phase: legal_approved`.
+1. The owner approved the split and the three boundary resolutions
+   (`openapi.yaml`, `examples/` + `tests/golden/`, `governance/*.yaml` +
+   `licenses/**` → Apache-2.0).
+2. The root `LICENSE` was replaced with the dual-licence notice. The texts
+   were copied verbatim to `LICENSE-CODE` and `LICENSE-DOCS`.
+3. The legal-gate approval was appended to `governance/release-policy.yaml`,
+   with `phase: legal_approved`.
 4. Verified via `scripts/validate_release_policy.py` and
    `tests/contracts/test_release_policy.py`.
 
-## Provenance
+## Provenance and hash verification
 
-Source URLs, retrieval timestamps, and SHA-256 hashes for both texts are
-recorded in [`licenses/PROVENANCE.json`](PROVENANCE.json). Re-verify with:
+Source URLs, retrieval timestamps, sizes and SHA-256 hashes for both texts are
+recorded in [`licenses/PROVENANCE.json`](PROVENANCE.json). The root copies
+must be byte-identical to them:
+
+| File | Must equal | SHA-256 | Bytes |
+|---|---|---|---|
+| `licenses/Apache-2.0.txt` | `PROVENANCE.json` entry `Apache-2.0` | `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30` | 11358 |
+| `LICENSE-CODE` | `licenses/Apache-2.0.txt` | `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30` | 11358 |
+| `licenses/CC-BY-4.0.txt` | `PROVENANCE.json` entry `CC-BY-4.0` | `9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411` | 18657 |
+| `LICENSE-DOCS` | `licenses/CC-BY-4.0.txt` | `9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411` | 18657 |
+
+Re-verify with:
 
 ```bash
-shasum -a 256 licenses/Apache-2.0.txt licenses/CC-BY-4.0.txt
+shasum -a 256 LICENSE-CODE licenses/Apache-2.0.txt LICENSE-DOCS licenses/CC-BY-4.0.txt
+cmp LICENSE-CODE licenses/Apache-2.0.txt && cmp LICENSE-DOCS licenses/CC-BY-4.0.txt
 ```
+
+Last manual verification: 2026-12-01, at base commit `5411f62`. All four
+hashes and sizes match. CI does not yet check these hashes; that is tracked
+under "Checks that are still manual" in `docs/REPOSITORY.md`.

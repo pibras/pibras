@@ -147,16 +147,22 @@
       }
     },
     {
+      "$comment": "Cumulative: legal_approved, rc and final all require the legal gate (final ⊇ rc ⊇ legal ⊇ rfc ⊇ identity).",
       "if": {
         "properties": {
           "phase": {
-            "const": "legal_approved"
+            "enum": [
+              "legal_approved",
+              "rc",
+              "final"
+            ]
           }
         }
       },
       "then": {
         "properties": {
           "approvals": {
+            "description": "Pelo menos uma aprovação no gate 'legal' (cumulativo a partir de legal_approved).",
             "contains": {
               "type": "object",
               "properties": {
@@ -173,16 +179,21 @@
       }
     },
     {
+      "$comment": "Cumulative: rc and final both require the rc gate.",
       "if": {
         "properties": {
           "phase": {
-            "const": "rc"
+            "enum": [
+              "rc",
+              "final"
+            ]
           }
         }
       },
       "then": {
         "properties": {
           "approvals": {
+            "description": "Pelo menos uma aprovação no gate 'rc' (cumulativo a partir de rc).",
             "contains": {
               "type": "object",
               "properties": {

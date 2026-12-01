@@ -1,0 +1,37 @@
+{
+  "id": "listing-projection-leaks-masked-price",
+  "schema_ref": "#/$defs/Listing",
+  "expected_result": "invalid",
+  "expected_error": "price_display=on_request but exposes price",
+  "reason": "A schema-valid listing with price_display=on_request whose projection still carries a formatted BRL amount. The projection executor must treat any digit or currency marker as a leak.",
+  "payload": {
+    "id": "a1b2c3d4-0002-4a5b-8c6d-000000000002",
+    "property_id": "9b2e7c84-1d3a-4f6b-8a21-7c0f5e9d4a11",
+    "channel_id": "77777777-7777-4777-8777-777777777777",
+    "locale": "pt-BR",
+    "transaction_type": "sale",
+    "title_public": "Cobertura duplex no Itaim",
+    "description_public": "Texto público aprovado.",
+    "price_display": "on_request",
+    "address_display": "approximate",
+    "listing_status": "published",
+    "exposure_level": "restricted",
+    "provenance": {
+      "source_system": "mbras_internal",
+      "trust_tier": 2,
+      "ingested_at": "2026-06-19T12:00:00Z"
+    },
+    "audit": {
+      "created_at": "2026-06-19T12:00:00Z",
+      "updated_at": "2026-06-19T12:00:00Z",
+      "version": 1,
+      "record_state": "active"
+    }
+  },
+  "projection_expectation": {
+    "address.street": null,
+    "address.number": null,
+    "price": "R$ 17.500.000,00",
+    "neighborhood": "Itaim Bibi"
+  }
+}

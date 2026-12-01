@@ -15,7 +15,10 @@ Findings use the same stable-ID + severity model as the parity checker
 as blocking: identity reconciliation is out of scope for these gates.
 
 Exit code is 1 when any non-identity critical/high/medium finding is
-emitted, 0 otherwise.
+emitted, 0 otherwise. The entity directory itself is a precondition: when it
+does not exist, or any of the expected entity files is missing, malformed or
+all of them are empty, the checker exits 1 with status "error" instead of
+reporting a vacuous green over zero records.
 
 Usage:
     uv run scripts/check_domain_invariants.py --entities DIR [--format json|text]
@@ -29,6 +32,11 @@ from pathlib import Path
 
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 BLOCKING_SEVERITIES = {"critical", "high", "medium"}
+ENTITY_FILES = ("buildings", "units", "properties")
+
+
+class EntityDatasetError(Exception):
+    """The entity directory cannot support a meaningful invariant run."""
 
 
 def finding(fid: str, severity: str, rule_class: str, message: str, evidence: dict) -> dict:
@@ -45,8 +53,27 @@ def finding(fid: str, severity: str, rule_class: str, message: str, evidence: di
 def load(entities_dir: Path, name: str) -> list[dict]:
     path = entities_dir / f"{name}.json"
     if not path.is_file():
-        return []
-    return json.loads(path.read_text(encoding="utf-8"))
+        raise EntityDatasetError(f"missing entity file {path}")
+    try:
+        records = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise EntityDatasetError(f"{path} is not valid JSON: {exc}") from exc
+    if not isinstance(records, list) or not all(
+        isinstance(record, dict) and "id" in record for record in records
+    ):
+        raise EntityDatasetError(f"{path} must be a JSON array of objects with an 'id'")
+    return records
+
+
+def validate_entities_dir(entities_dir: Path) -> None:
+    if not entities_dir.is_dir():
+        raise EntityDatasetError(f"entities directory {entities_dir} does not exist")
+    present = [name for name in ENTITY_FILES if (entities_dir / f"{name}.json").is_file()]
+    if not present:
+        expected = ", ".join(f"{name}.json" for name in ENTITY_FILES)
+        raise EntityDatasetError(f"entities directory {entities_dir} contains none of {expected}")
+    if not any(load(entities_dir, name) for name in ENTITY_FILES):
+        raise EntityDatasetError(f"entities directory {entities_dir} has no records")
 
 
 def run_checks(entities_dir: Path) -> list[dict]:
@@ -125,6 +152,23 @@ def run_checks(entities_dir: Path) -> list[dict]:
     return findings
 
 
+def report_dataset_error(entities_dir: Path, message: str, output_format: str) -> int:
+    print(f"ERROR domain-invariants: {message}", file=sys.stderr)
+    if output_format == "json":
+        report = {
+            "check": "domain-invariants",
+            "entities": str(entities_dir),
+            "severity_enum": list(SEVERITIES),
+            "findings": [],
+            "blocking_count": 0,
+            "status": "error",
+            "error": message,
+        }
+        json.dump(report, sys.stdout, indent=2, sort_keys=True)
+        sys.stdout.write("\n")
+    return 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--entities", required=True, help="entity fixture directory")
@@ -132,7 +176,11 @@ def main() -> int:
     args = parser.parse_args()
 
     entities_dir = Path(args.entities).resolve()
-    findings = run_checks(entities_dir)
+    try:
+        validate_entities_dir(entities_dir)
+        findings = run_checks(entities_dir)
+    except EntityDatasetError as exc:
+        return report_dataset_error(entities_dir, str(exc), args.format)
     blocking = [
         f
         for f in findings

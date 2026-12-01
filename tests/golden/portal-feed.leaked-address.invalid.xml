@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Negative fixture: AddressDisplay=hidden but street and neighbourhood are
+     still emitted. Price is masked correctly, so the only failure mode is the
+     address leak. -->
+<Listings>
+  <Listing>
+    <ExternalId namespace="pibras" key="property_code">MB18496</ExternalId>
+    <TransactionType>sale</TransactionType>
+    <Title>Casa em condomínio</Title>
+    <PriceDisplay>on_request</PriceDisplay>
+    <AddressDisplay>hidden</AddressDisplay>
+    <Street>Rua Exemplo</Street>
+    <Neighborhood>Jardim Europa</Neighborhood>
+  </Listing>
+</Listings>

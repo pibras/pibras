@@ -16,6 +16,7 @@
     "version": "0.2-draft",
     "fixture_path": "tests/golden/property.invalid-money.json",
     "expected_result": "invalid",
+    "expected_error": "Additional properties are not allowed ('asking_price_brl' was unexpected)",
     "applies_to": [
       "schema",
       "types"
@@ -38,6 +39,7 @@
     "version": "0.2-draft",
     "fixture_path": "tests/golden/portal-feed.valid.xml",
     "expected_result": "valid",
+    "validator": "portal-feed",
     "applies_to": [
       "portal-feed"
     ]
@@ -48,6 +50,7 @@
     "version": "0.2-draft",
     "fixture_path": "tests/golden/import-row.pending-change.json",
     "expected_result": "valid",
+    "validator": "survivorship",
     "applies_to": [
       "import",
       "ingestion",
@@ -84,6 +87,7 @@
     "version": "0.2-draft",
     "fixture_path": "tests/golden/unit.duplicate-candidate.json",
     "expected_result": "valid",
+    "validator": "dedupe",
     "applies_to": [
       "dedupe",
       "db",
@@ -96,6 +100,7 @@
     "version": "0.2-draft",
     "fixture_path": "tests/golden/pending-change.external-overwrite.json",
     "expected_result": "valid",
+    "validator": "survivorship",
     "applies_to": [
       "db",
       "ingestion",
@@ -144,6 +149,7 @@
     "version": "0.2-draft",
     "fixture_path": "tests/golden/pending-change.owner-pii-protected.json",
     "expected_result": "valid",
+    "validator": "survivorship",
     "applies_to": [
       "db",
       "ingestion",
@@ -157,6 +163,7 @@
     "version": "0.2-draft",
     "fixture_path": "tests/golden/unit.dedupe-review-band.json",
     "expected_result": "valid",
+    "validator": "dedupe",
     "applies_to": [
       "dedupe",
       "db",
@@ -307,5 +314,67 @@
     "expected_result": "invalid",
     "validator": "schema-org",
     "applies_to": ["mappings"]
+  },
+  {
+    "id": "data-subject-request-invalid-status",
+    "title": "DSAR rejects a status outside the LGPD lifecycle enum",
+    "version": "0.2-draft",
+    "fixture_path": "tests/golden/data-subject-request.invalid-status.json",
+    "expected_result": "invalid",
+    "applies_to": ["schema", "types", "lgpd"]
+  },
+  {
+    "id": "listing-projection-leaks-masked-price",
+    "title": "Projection rejects a formatted BRL amount under price_display=on_request",
+    "version": "0.2-draft",
+    "fixture_path": "tests/golden/listing.leaked-masked-price.invalid.json",
+    "expected_result": "invalid",
+    "applies_to": ["schema", "policy", "listing"]
+  },
+  {
+    "id": "portal-feed-leaked-price",
+    "title": "Portal feed rejects Price without PriceDisplay=visible, even under a nested envelope",
+    "version": "0.2-draft",
+    "fixture_path": "tests/golden/portal-feed.leaked-price.invalid.xml",
+    "expected_result": "invalid",
+    "expected_error": "exposes Price without PriceDisplay=visible",
+    "validator": "portal-feed",
+    "applies_to": ["portal-feed"]
+  },
+  {
+    "id": "portal-feed-leaked-hidden-address",
+    "title": "Portal feed rejects address elements when AddressDisplay=hidden",
+    "version": "0.2-draft",
+    "fixture_path": "tests/golden/portal-feed.leaked-address.invalid.xml",
+    "expected_result": "invalid",
+    "expected_error": "with AddressDisplay=hidden",
+    "validator": "portal-feed",
+    "applies_to": ["portal-feed"]
+  },
+  {
+    "id": "unit-dedupe-below-auto-threshold",
+    "title": "Dedupe rejects auto-merge below the 0.95 threshold",
+    "version": "0.2-draft",
+    "fixture_path": "tests/golden/unit.dedupe-below-auto-threshold.invalid.json",
+    "expected_result": "invalid",
+    "validator": "dedupe",
+    "applies_to": ["dedupe", "db", "docs"]
+  },
+  {
+    "id": "lower-trust-source-direct-apply-rejected",
+    "title": "Survivorship rejects a lower-trust source overwriting a trusted price directly",
+    "version": "0.2-draft",
+    "fixture_path": "tests/golden/pending-change.lower-trust-direct-apply.invalid.json",
+    "expected_result": "invalid",
+    "validator": "survivorship",
+    "applies_to": ["db", "ingestion", "docs"]
+  },
+  {
+    "id": "exposure-policy-unknown-condition-fails-closed",
+    "title": "ExposurePolicy fails closed on a rule condition the evaluator does not support",
+    "version": "0.2-draft",
+    "fixture_path": "tests/golden/exposure-policy.unknown-condition.invalid.json",
+    "expected_result": "invalid",
+    "applies_to": ["schema", "policy"]
   }
 ]

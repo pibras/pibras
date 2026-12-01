@@ -12,6 +12,7 @@ export * from "./media/uploader.ts";
 export * from "./media/processor.ts";
 export * from "./media/phash.ts";
 export * from "./policy/evaluator.ts";
+export * from "./privacy/dsar-service.ts";
 export * from "./distribution/twenty-crm-sync.ts";
 export * from "./distribution/portal-xml-generator.ts";
 export * from "./distribution/feed-dispatcher.ts";

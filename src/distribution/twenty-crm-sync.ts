@@ -1,18 +1,25 @@
-import { randomUUID } from "node:crypto";
 import type {
   Property,
   Unit,
   MediaAsset,
-  Address,
-  Provenance,
+  Money,
 } from "../../types/mbras.ts";
-import { TRUST_TIERS } from "../../types/mbras.ts";
+import {
+  TRUST_TIERS,
+  PropertyStatus as PropertyStatusEnum,
+  Currency as CurrencyEnum,
+} from "../../types/mbras.ts";
 import {
   SurvivorshipArbitrator,
   type ArbitrationResult,
 } from "../survivorship/arbitrator.ts";
 import { RawReceiver } from "../ingestion/raw-receiver.ts";
+import { classifyPropertyStatus } from "../ingestion/mappers/generic-csv-mapper.ts";
 
+/**
+ * Payload do objeto Property no TwentyCRM.
+ * Valores monetários (`*Amount`) são SEMPRE centavos inteiros, nos dois sentidos.
+ */
 export interface TwentyCRMPropertyPayload {
   id?: string | undefined;
   name?: string | undefined;
@@ -20,8 +27,10 @@ export interface TwentyCRMPropertyPayload {
   pibrasUnitId?: string | undefined;
   code?: string | undefined;
   status?: string | undefined;
+  /** Centavos inteiros (>= 0). */
   askingPriceAmount?: number | undefined;
   askingPriceCurrency?: string | undefined;
+  /** Centavos inteiros (>= 0). */
   rentPriceAmount?: number | undefined;
   condoFeeAmount?: number | undefined;
   iptuAnnualAmount?: number | undefined;
@@ -44,6 +53,31 @@ export interface TwentyCRMPropertyPayload {
   summary?: string | undefined;
   updatedAt?: string | undefined;
   [key: string]: unknown;
+}
+
+/** Campo do CRM recusado na validação de entrada, com o motivo. */
+export interface TwentyCRMRejectedField {
+  field: string;
+  reason: string;
+}
+
+function isNonNegativeSafeInteger(val: unknown): val is number {
+  return typeof val === "number" && Number.isSafeInteger(val) && val >= 0;
+}
+
+function isNonNegativeFinite(val: unknown): val is number {
+  return typeof val === "number" && Number.isFinite(val) && val >= 0;
+}
+
+function nonEmptyString(val: unknown): string | null {
+  return typeof val === "string" && val.trim().length > 0 ? val : null;
+}
+
+function resolveStatus(val: unknown): Property["property_status"] | null {
+  const canonical = PropertyStatusEnum.safeParse(val);
+  if (canonical.success) return canonical.data;
+  const classified = classifyPropertyStatus(val);
+  return classified.recognized ? classified.value : null;
 }
 
 export class TwentyCRMSync {
@@ -95,6 +129,74 @@ export class TwentyCRMSync {
   }
 
   /**
+   * Valida e converte o payload do CRM nos campos de Property propostos.
+   * Status fora do enum, moeda desconhecida e valores não inteiros/negativos
+   * são recusados antes da arbitragem.
+   */
+  private static buildIncomingProperty(
+    payload: TwentyCRMPropertyPayload,
+    rejected: TwentyCRMRejectedField[],
+  ): Record<string, unknown> {
+    const incoming: Record<string, unknown> = {};
+
+    if (payload.status !== undefined && payload.status !== null && payload.status !== "") {
+      const status = resolveStatus(payload.status);
+      if (status) incoming["property_status"] = status;
+      else rejected.push({ field: "status", reason: `unknown property status '${String(payload.status)}'` });
+    }
+
+    const headline = nonEmptyString(payload.headline);
+    if (headline) incoming["headline"] = headline;
+    else if (payload.headline !== undefined && payload.headline !== "") rejected.push({ field: "headline", reason: "must be a non-empty string" });
+
+    const summary = nonEmptyString(payload.summary);
+    if (summary) incoming["summary"] = summary;
+    else if (payload.summary !== undefined && payload.summary !== "") rejected.push({ field: "summary", reason: "must be a non-empty string" });
+
+    if (payload.exclusive !== undefined) {
+      if (typeof payload.exclusive === "boolean") incoming["exclusive"] = payload.exclusive;
+      else rejected.push({ field: "exclusive", reason: "must be a boolean" });
+    }
+
+    if (payload.askingPriceAmount !== undefined) {
+      const currency = CurrencyEnum.safeParse(payload.askingPriceCurrency ?? "BRL");
+      if (!isNonNegativeSafeInteger(payload.askingPriceAmount)) {
+        rejected.push({ field: "askingPriceAmount", reason: "must be a non-negative integer amount in centavos" });
+      } else if (!currency.success) {
+        rejected.push({ field: "askingPriceCurrency", reason: `unsupported currency '${String(payload.askingPriceCurrency)}'` });
+      } else {
+        const money: Money = { amount: payload.askingPriceAmount, currency: currency.data };
+        incoming["asking_price"] = money;
+      }
+    }
+
+    return incoming;
+  }
+
+  private static buildIncomingUnit(
+    payload: TwentyCRMPropertyPayload,
+    rejected: TwentyCRMRejectedField[],
+  ): Record<string, unknown> {
+    const incoming: Record<string, unknown> = {};
+    const counts: Array<[keyof TwentyCRMPropertyPayload & string, string]> = [
+      ["bedrooms", "bedrooms"],
+      ["suites", "suites"],
+      ["parkingSpaces", "parking_spaces"],
+    ];
+    for (const [source, target] of counts) {
+      const value = payload[source];
+      if (value === undefined) continue;
+      if (isNonNegativeSafeInteger(value)) incoming[target] = value;
+      else rejected.push({ field: source, reason: "must be a non-negative integer" });
+    }
+    if (payload.usableAreaM2 !== undefined) {
+      if (isNonNegativeFinite(payload.usableAreaM2)) incoming["usable_area_m2"] = payload.usableAreaM2;
+      else rejected.push({ field: "usableAreaM2", reason: "must be a non-negative number" });
+    }
+    return incoming;
+  }
+
+  /**
    * Ingesta um webhook ou atualização do TwentyCRM e executa a arbitragem de precedência contra os dados canônicos.
    */
   public static fromTwentyCRM(params: {
@@ -106,25 +208,19 @@ export class TwentyCRMSync {
     propertyArbitration: ArbitrationResult;
     unitArbitration?: ArbitrationResult | undefined;
     raw_receipt: ReturnType<typeof RawReceiver.receive>;
+    rejected_fields: TwentyCRMRejectedField[];
   } {
+    const payload: TwentyCRMPropertyPayload =
+      params.twentyPayload !== null && typeof params.twentyPayload === "object" ? params.twentyPayload : {};
     const rawReceipt = RawReceiver.receive({
       source_system: "twenty_crm",
-      source_record_id: params.twentyPayload.id ?? params.twentyPayload.code,
-      payload: params.twentyPayload as Record<string, unknown>,
+      source_record_id: nonEmptyString(payload.id) ?? nonEmptyString(payload.code),
+      payload: payload as Record<string, unknown>,
       sync_batch_id: params.sync_batch_id,
     });
 
-    const incomingPropData: Record<string, unknown> = {};
-    if (params.twentyPayload.status) incomingPropData["property_status"] = params.twentyPayload.status;
-    if (params.twentyPayload.headline) incomingPropData["headline"] = params.twentyPayload.headline;
-    if (params.twentyPayload.summary) incomingPropData["summary"] = params.twentyPayload.summary;
-    if (params.twentyPayload.exclusive !== undefined) incomingPropData["exclusive"] = params.twentyPayload.exclusive;
-    if (params.twentyPayload.askingPriceAmount !== undefined) {
-      incomingPropData["asking_price"] = {
-        amount: params.twentyPayload.askingPriceAmount,
-        currency: (params.twentyPayload.askingPriceCurrency || "BRL") as "BRL" | "USD" | "EUR",
-      };
-    }
+    const rejected: TwentyCRMRejectedField[] = [];
+    const incomingPropData = TwentyCRMSync.buildIncomingProperty(payload, rejected);
 
     const currentPropData = params.currentProperty ? (params.currentProperty as unknown as Record<string, unknown>) : null;
     const currentPropTier = params.currentProperty ? params.currentProperty.provenance.trust_tier : null;
@@ -142,12 +238,7 @@ export class TwentyCRMSync {
 
     let unitArbitration: ArbitrationResult | undefined;
     if (params.currentUnit) {
-      const incomingUnitData: Record<string, unknown> = {};
-      if (params.twentyPayload.bedrooms !== undefined) incomingUnitData["bedrooms"] = params.twentyPayload.bedrooms;
-      if (params.twentyPayload.suites !== undefined) incomingUnitData["suites"] = params.twentyPayload.suites;
-      if (params.twentyPayload.parkingSpaces !== undefined) incomingUnitData["parking_spaces"] = params.twentyPayload.parkingSpaces;
-      if (params.twentyPayload.usableAreaM2 !== undefined) incomingUnitData["usable_area_m2"] = params.twentyPayload.usableAreaM2;
-
+      const incomingUnitData = TwentyCRMSync.buildIncomingUnit(payload, rejected);
       unitArbitration = SurvivorshipArbitrator.arbitrate({
         entity_type: "unit",
         entity_id: params.currentUnit.id,
@@ -164,6 +255,7 @@ export class TwentyCRMSync {
       propertyArbitration,
       unitArbitration,
       raw_receipt: rawReceipt,
+      rejected_fields: rejected,
     };
   }
 }

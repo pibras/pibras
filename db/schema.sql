@@ -1,12 +1,30 @@
 -- =====================================================================
 -- Padrão PIBRAS de Dados Imobiliários — Modelo Canônico (Postgres / Neon)
--- Versão 0.1.0 · 2026-06-18
--- Fonte de verdade: docs/PROPERTY-STANDARD-v0.1.md
+-- Versão 0.2.0 · 2026-12-01
+-- Fonte de verdade: docs/PIBRAS-STANDARD-v0.2.md (contrato formal: schema/mbras.schema.json)
 --
 -- Convenções:
---   * dinheiro: <campo>_amount BIGINT (centavos) + <campo>_currency currency
+--   * dinheiro: <campo>_amount money_amount (BIGINT em centavos, 0..2^53-1)
+--     + <campo>_currency currency
 --   * instantes: TIMESTAMPTZ (UTC) · datas: DATE · áreas: NUMERIC (m²)
 --   * toda entidade primária carrega provenance (src_*) e audit (created_at...)
+--   * enums, campos de governança LGPD, Money e entidades são verificados
+--     contra o JSON Schema e o Zod por scripts/check_deep_contract_parity.py
+--
+-- Escopo de tenant (v0.2):
+--   * Inventário (building, unit, property, listing, owner, broker,
+--     media_asset, document) é single-tenant POR INSTÂNCIA: o isolamento é
+--     por banco/schema, não por coluna. Uma implantação multi-tenant num único
+--     banco precisa adicionar tenant_id NOT NULL + FK composta + RLS nessas
+--     tabelas (fora do escopo desta referência).
+--   * Governança LGPD (processing_purpose, legal_basis_assessment,
+--     partner_relationship, field_allowlist, sharing_event,
+--     legacy_import_qualification, data_subject_request, retention_policy)
+--     carrega tenant_id NOT NULL; field_allowlist e sharing_event impõem
+--     coerência de tenant por trigger.
+--   * GRANTs/RLS são responsabilidade da implantação. property_public é a
+--     única superfície destinada a papéis públicos; property_full e as
+--     tabelas base nunca devem ser concedidas a eles.
 -- =====================================================================
 
 BEGIN;
@@ -60,14 +78,27 @@ CREATE TYPE import_batch_status AS ENUM ('draft','mapping','validating','reviewi
 CREATE TYPE lead_stage      AS ENUM ('new','qualified','engaged','negotiating','won','lost');
 CREATE TYPE visit_status    AS ENUM ('scheduled','done','no_show','cancelled');
 CREATE TYPE offer_status    AS ENUM ('submitted','countered','accepted','rejected','withdrawn');
-CREATE TYPE legal_basis_type AS ENUM ('consent','legal_obligation','public_policy','research','contract','rights_exercise','life_protection','health_protection','legitimate_interest','credit_protection');
+-- Governança LGPD v0.2: conjunto canônico idêntico ao JSON Schema e ao Zod.
+-- Reconciliação v0.2.0: rights_exercise -> judicial_exercise; allowed -> authorized;
+-- pending -> draft e completed -> imported (legacy_qualification_status).
+CREATE TYPE legal_basis_type AS ENUM ('consent','legal_obligation','public_policy','research','contract','judicial_exercise','life_protection','health_protection','legitimate_interest','credit_protection');
 CREATE TYPE assessment_status AS ENUM ('draft','approved','rejected','expired','revoked');
 CREATE TYPE partner_role AS ENUM ('operator','independent_controller','joint_controller');
-CREATE TYPE allowlist_status AS ENUM ('draft','active','retired');
-CREATE TYPE sharing_event_status AS ENUM ('allowed','blocked','failed','delivered');
+CREATE TYPE allowlist_status AS ENUM ('draft','active','suspended','retired');
+CREATE TYPE allowlist_transformation AS ENUM ('none','mask','tokenize','truncate','aggregate');
+CREATE TYPE sharing_event_status AS ENUM ('authorized','delivered','failed','blocked');
+CREATE TYPE sharing_direction AS ENUM ('hub_to_spoke','spoke_to_hub');
 CREATE TYPE dsar_propagation_status AS ENUM ('pending','sent','acknowledged','fulfilled','failed','not_applicable');
-CREATE TYPE automated_decision_outcome AS ENUM ('approved','denied','ranked','routed','flagged','other');
-CREATE TYPE legacy_qualification_status AS ENUM ('pending','approved','rejected','quarantined','completed');
+CREATE TYPE automated_decision_outcome AS ENUM ('approved','denied','ranked','routed','flagged','no_effect','other');
+CREATE TYPE automated_review_status AS ENUM ('not_requested','requested','under_review','completed');
+CREATE TYPE legacy_qualification_status AS ENUM ('draft','reviewing','approved','rejected','quarantined','imported');
+
+-- ---------------------------------------------------------------------
+-- Money: centavos inteiros, nunca negativos, dentro do intervalo de inteiros
+-- seguros de JSON/JS (2^53 - 1), igual a Money.amount no JSON Schema e no Zod.
+-- ---------------------------------------------------------------------
+CREATE DOMAIN money_amount AS BIGINT
+  CHECK (VALUE >= 0 AND VALUE <= 9007199254740991);
 
 -- ---------------------------------------------------------------------
 -- Gatilho genérico: updated_at + version++
@@ -76,6 +107,15 @@ CREATE OR REPLACE FUNCTION touch_row() RETURNS trigger AS $$
 BEGIN
   NEW.updated_at := now();
   NEW.version    := COALESCE(OLD.version, 0) + 1;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Variante para tabelas sem coluna version (ex.: field_allowlist_version,
+-- cujo número de versão é dado de negócio, não contador de linha).
+CREATE OR REPLACE FUNCTION touch_updated_at() RETURNS trigger AS $$
+BEGIN
+  NEW.updated_at := now();
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
@@ -151,11 +191,11 @@ CREATE TABLE neighborhood (
   city            TEXT,
   state           CHAR(2),
   zone            TEXT,
-  centroid_lat    DOUBLE PRECISION,
-  centroid_lng    DOUBLE PRECISION,
+  centroid_lat    DOUBLE PRECISION CHECK (centroid_lat BETWEEN -90 AND 90),
+  centroid_lng    DOUBLE PRECISION CHECK (centroid_lng BETWEEN -180 AND 180),
   polygon         JSONB,                  -- GeoJSON Polygon
   demand_index    NUMERIC,
-  avg_price_m2_amount   BIGINT,
+  avg_price_m2_amount   money_amount,
   avg_price_m2_currency currency DEFAULT 'BRL',
   UNIQUE (canonical_name, city, state)
 );
@@ -170,11 +210,11 @@ CREATE TABLE geography (
   city            TEXT,
   state           CHAR(2),
   zone            TEXT,
-  centroid_lat    DOUBLE PRECISION,
-  centroid_lng    DOUBLE PRECISION,
+  centroid_lat    DOUBLE PRECISION CHECK (centroid_lat BETWEEN -90 AND 90),
+  centroid_lng    DOUBLE PRECISION CHECK (centroid_lng BETWEEN -180 AND 180),
   polygon         JSONB,
   demand_index    NUMERIC,
-  avg_price_m2_amount   BIGINT,
+  avg_price_m2_amount   money_amount,
   avg_price_m2_currency currency DEFAULT 'BRL',
   UNIQUE (geography_type, canonical_name, city, state)
 );
@@ -198,8 +238,8 @@ CREATE TABLE building (
   addr_state      CHAR(2),
   addr_postal_code TEXT,
   addr_country    CHAR(2) NOT NULL DEFAULT 'BR',
-  addr_latitude   DOUBLE PRECISION,
-  addr_longitude  DOUBLE PRECISION,
+  addr_latitude   DOUBLE PRECISION CHECK (addr_latitude BETWEEN -90 AND 90),
+  addr_longitude  DOUBLE PRECISION CHECK (addr_longitude BETWEEN -180 AND 180),
   addr_geo_precision geo_precision,
   building_status building_status,
   year_built      INTEGER,
@@ -255,8 +295,8 @@ CREATE TABLE unit (
   addr_state      CHAR(2),
   addr_postal_code TEXT,
   addr_country    CHAR(2) DEFAULT 'BR',
-  addr_latitude   DOUBLE PRECISION,
-  addr_longitude  DOUBLE PRECISION,
+  addr_latitude   DOUBLE PRECISION CHECK (addr_latitude BETWEEN -90 AND 90),
+  addr_longitude  DOUBLE PRECISION CHECK (addr_longitude BETWEEN -180 AND 180),
   addr_geo_precision geo_precision,
   unit_number     TEXT,
   tower           TEXT,
@@ -272,9 +312,9 @@ CREATE TABLE unit (
   view_type       TEXT,
   ceiling_height_m NUMERIC CHECK (ceiling_height_m >= 0),
   features        TEXT[] NOT NULL DEFAULT '{}',
-  condo_fee_amount    BIGINT,
+  condo_fee_amount    money_amount,
   condo_fee_currency  currency DEFAULT 'BRL',
-  iptu_annual_amount   BIGINT,
+  iptu_annual_amount   money_amount,
   iptu_annual_currency currency DEFAULT 'BRL',
   -- provenance
   src_system      source_system NOT NULL,
@@ -293,7 +333,9 @@ CREATE TABLE unit (
   version         INTEGER NOT NULL DEFAULT 1,
   record_state    record_state NOT NULL DEFAULT 'active',
   completeness_score SMALLINT CHECK (completeness_score BETWEEN 0 AND 100),
-  data_quality    JSONB
+  data_quality    JSONB,
+  -- Uma unidade nunca é duplicata de si mesma (laço impediria a sobrevivência).
+  CHECK (duplicate_of_unit_id IS NULL OR duplicate_of_unit_id <> id)
 );
 CREATE INDEX idx_unit_building ON unit(building_id);
 CREATE INDEX idx_unit_matricula ON unit(matricula) WHERE matricula IS NOT NULL;
@@ -377,11 +419,11 @@ CREATE TABLE property (
   transaction_type transaction_type NOT NULL,
   property_status property_status NOT NULL DEFAULT 'draft',
   availability    availability,
-  asking_price_amount    BIGINT,
+  asking_price_amount    money_amount,
   asking_price_currency  currency DEFAULT 'BRL',
-  min_accepted_price_amount   BIGINT,     -- sensível
+  min_accepted_price_amount   money_amount,     -- sensível
   min_accepted_price_currency currency DEFAULT 'BRL',
-  rent_price_amount      BIGINT,
+  rent_price_amount      money_amount,
   rent_price_currency    currency DEFAULT 'BRL',
   exclusive       BOOLEAN NOT NULL DEFAULT false,
   exclusivity_until DATE,
@@ -417,6 +459,29 @@ CREATE INDEX idx_property_record_state ON property(record_state);
 CREATE INDEX idx_property_txn ON property(transaction_type);
 CREATE TRIGGER trg_property_touch BEFORE UPDATE ON property FOR EACH ROW EXECUTE FUNCTION touch_row();
 
+-- Property.building_id, quando informado, precisa coincidir com o edifício da
+-- Unit. Sem isso property_full/property_public (COALESCE) escolheriam um
+-- edifício silenciosamente divergente.
+CREATE OR REPLACE FUNCTION enforce_property_building_matches_unit() RETURNS trigger AS $$
+DECLARE
+  v_unit_building UUID;
+BEGIN
+  IF NEW.building_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  SELECT building_id INTO v_unit_building FROM unit WHERE id = NEW.unit_id;
+  IF v_unit_building IS NOT NULL AND v_unit_building <> NEW.building_id THEN
+    RAISE EXCEPTION 'property %: building_id % differs from unit.building_id %',
+      NEW.id, NEW.building_id, v_unit_building
+      USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER trg_property_building_matches_unit
+  BEFORE INSERT OR UPDATE OF building_id, unit_id ON property
+  FOR EACH ROW EXECUTE FUNCTION enforce_property_building_matches_unit();
+
 CREATE TABLE property_external_id (
   property_id   UUID NOT NULL REFERENCES property(id) ON DELETE CASCADE,
   namespace     TEXT NOT NULL,
@@ -443,7 +508,7 @@ CREATE TABLE property_intelligence (
   noise_level     SMALLINT CHECK (noise_level BETWEEN 0 AND 100),
   liquidity_score SMALLINT CHECK (liquidity_score BETWEEN 0 AND 100),
   match_score     SMALLINT CHECK (match_score BETWEEN 0 AND 100),
-  defensible_price_amount   BIGINT,
+  defensible_price_amount   money_amount,
   defensible_price_currency currency DEFAULT 'BRL',
   off_market_potential SMALLINT CHECK (off_market_potential BETWEEN 0 AND 100),
   demand_notes    TEXT,
@@ -487,6 +552,10 @@ CREATE TABLE party (
   addr_longitude  DOUBLE PRECISION CHECK (addr_longitude BETWEEN -180 AND 180),
   addr_geo_precision geo_precision,
   addr_formatted  TEXT,
+  -- Migrados de owner (v0.1.0) para que Owner -> Party não perca consentimento.
+  preferred_contact TEXT,
+  marketing_consent BOOLEAN NOT NULL DEFAULT false,
+  notes           TEXT,
   legal_basis     TEXT,
   processing_purpose TEXT,
   retention_policy_id UUID,  -- FK -> retention_policy.id (soft ref)
@@ -529,7 +598,9 @@ CREATE TABLE ownership (
   -- XOR: a titularidade recai sobre a unidade física OU sobre o ciclo
   -- comercial, nunca sobre ambos. Vincular os dois torna ambígua a soma
   -- de participação e duplica a mesma titularidade em dois eixos.
-  CHECK (num_nonnulls(unit_id, property_id) = 1)
+  -- Espelhado no oneOf do JSON Schema e no .refine() do Zod.
+  CHECK (num_nonnulls(unit_id, property_id) = 1),
+  CHECK (ends_at IS NULL OR starts_at IS NULL OR ends_at >= starts_at)
 );
 -- A soma de participação ativa por recurso não pode exceder 100%. Um CHECK
 -- de tabela não alcança outras linhas, então a regra vive em trigger.
@@ -566,6 +637,111 @@ CREATE INDEX idx_ownership_unit ON ownership(unit_id);
 CREATE INDEX idx_ownership_property ON ownership(property_id);
 CREATE TRIGGER trg_ownership_touch BEFORE UPDATE ON ownership FOR EACH ROW EXECUTE FUNCTION touch_row();
 
+-- ---------------------------------------------------------------------
+-- Migração Owner -> Party / Ownership (v0.1.0 -> v0.2)
+--
+-- owner e property_owners permanecem (compatibilidade v0.1.0; nenhuma tabela
+-- é removida). As duas views abaixo projetam o modelo antigo no formato v0.2
+-- sem cópia, e são a base da migração física:
+--
+--   owner_as_party                 owner           -> party (todos os campos,
+--                                  inclusive preferred_contact,
+--                                  marketing_consent e notes)
+--   property_owners_as_ownership   property_owners -> ownership (eixo property)
+--
+-- Migração física (uma vez, numa transação, depois de aplicar este DDL;
+-- :tenant_id é o tenant controlador da instância):
+--
+--   INSERT INTO party (id, tenant_id, party_type, name, legal_name, tax_id,
+--     email, phone, whatsapp, addr_street, addr_number, addr_complement,
+--     addr_neighborhood_id, addr_neighborhood_raw, addr_city, addr_state,
+--     addr_postal_code, addr_country, addr_latitude, addr_longitude,
+--     addr_geo_precision, addr_formatted, preferred_contact,
+--     marketing_consent, notes, src_system, src_record_id, trust_tier,
+--     ingested_at, ingested_by, sync_batch_id, created_at, updated_at,
+--     created_by, updated_by, version, record_state)
+--   SELECT id, :tenant_id, party_type, name, legal_name, tax_id, email, phone,
+--     whatsapp, addr_street, addr_number, addr_complement,
+--     addr_neighborhood_id, addr_neighborhood_raw, addr_city, addr_state,
+--     addr_postal_code, addr_country, addr_latitude, addr_longitude,
+--     addr_geo_precision, addr_formatted, preferred_contact,
+--     marketing_consent, notes, src_system, src_record_id, trust_tier,
+--     ingested_at, ingested_by, sync_batch_id, created_at, updated_at,
+--     created_by, updated_by, version, record_state
+--   FROM owner_as_party
+--   ON CONFLICT (id) DO NOTHING;
+--
+--   INSERT INTO ownership (party_id, property_id, ownership_pct, owner_role,
+--     is_primary, src_system, src_record_id, trust_tier)
+--   SELECT party_id, property_id, ownership_pct, owner_role, is_primary,
+--     src_system, src_record_id, trust_tier
+--   FROM property_owners_as_ownership;
+--
+-- O id de owner é preservado como id de party, então document.owner_id e
+-- PropertyOwnerLink.owner_id continuam resolvendo para o mesmo titular.
+-- addr_neighborhood_id aponta para geography em owner e em party (mesmo alvo).
+-- Verificação de ida e volta: para todo owner o,
+--   (SELECT count(*) FROM party p WHERE p.id = o.id) = 1, e os campos de
+--   owner_as_party coincidem com party campo a campo (EXCEPT vazio).
+-- ---------------------------------------------------------------------
+CREATE VIEW owner_as_party AS
+SELECT
+  o.id,
+  o.owner_type::text::party_type AS party_type,
+  o.name,
+  o.legal_name,
+  o.tax_id,
+  o.email,
+  o.phone,
+  o.whatsapp,
+  o.addr_street,
+  o.addr_number,
+  o.addr_complement,
+  o.addr_neighborhood_id,
+  o.addr_neighborhood_raw,
+  o.addr_city,
+  o.addr_state,
+  o.addr_postal_code,
+  o.addr_country,
+  o.addr_latitude,
+  o.addr_longitude,
+  o.addr_geo_precision,
+  o.addr_formatted,
+  o.preferred_contact,
+  o.marketing_consent,
+  o.notes,
+  o.src_system,
+  o.src_record_id,
+  o.trust_tier,
+  o.ingested_at,
+  o.ingested_by,
+  o.sync_batch_id,
+  o.created_at,
+  o.updated_at,
+  o.created_by,
+  o.updated_by,
+  o.version,
+  o.record_state
+FROM owner o;
+
+CREATE VIEW property_owners_as_ownership AS
+SELECT
+  po.owner_id      AS party_id,
+  po.property_id,
+  po.ownership_pct,
+  po.owner_role,
+  po.is_primary,
+  o.src_system,
+  o.src_record_id,
+  o.trust_tier
+FROM property_owners po
+JOIN owner o ON o.id = po.owner_id;
+
+COMMENT ON VIEW owner_as_party IS
+  'Compatibilidade v0.1.0 -> v0.2: owner projetado como party (sem tenant_id; a migração atribui o tenant controlador).';
+COMMENT ON VIEW property_owners_as_ownership IS
+  'Compatibilidade v0.1.0 -> v0.2: property_owners projetado como ownership no eixo property (XOR com unit_id).';
+
 CREATE TABLE property_brokers (
   property_id  UUID NOT NULL REFERENCES property(id) ON DELETE CASCADE,
   broker_id    UUID NOT NULL REFERENCES broker(id) ON DELETE CASCADE,
@@ -598,7 +774,7 @@ CREATE TABLE listing (
   description_public  TEXT,
   description_internal TEXT,
   price_display   price_display NOT NULL DEFAULT 'visible',
-  display_price_amount   BIGINT,
+  display_price_amount   money_amount,
   display_price_currency currency DEFAULT 'BRL',
   address_display address_display NOT NULL DEFAULT 'full',
   media_selection UUID[] NOT NULL DEFAULT '{}',
@@ -763,7 +939,7 @@ CREATE TABLE offer (
   id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   property_id   UUID NOT NULL REFERENCES property(id) ON DELETE CASCADE,
   buyer_ref     TEXT,
-  amount        BIGINT,
+  amount        money_amount,
   currency      currency DEFAULT 'BRL',
   offer_status  offer_status NOT NULL DEFAULT 'submitted',
   conditions    TEXT,
@@ -788,7 +964,11 @@ CREATE TABLE data_subject_request (
   notes         TEXT,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-  version       INTEGER NOT NULL DEFAULT 1
+  version       INTEGER NOT NULL DEFAULT 1,
+  -- Prazo nunca antecede o pedido; atendimento exige carimbo (espelhado no
+  -- allOf do JSON Schema e no .refine() do Zod).
+  CHECK (due_at >= requested_at),
+  CHECK (status <> 'fulfilled' OR fulfilled_at IS NOT NULL)
 );
 CREATE INDEX idx_dsr_tenant ON data_subject_request(tenant_id);
 CREATE INDEX idx_dsr_party ON data_subject_request(party_id);
@@ -850,15 +1030,32 @@ CREATE TRIGGER trg_import_mapping_touch BEFORE UPDATE ON import_mapping FOR EACH
 -- Estas tabelas registram fundamento, autorizacao e prova de compartilhamento.
 -- O ledger guarda somente metadados; payloads e valores pessoais nao pertencem aqui.
 -- =====================================================================
+--
+-- Modelo canônico = JSON Schema (schema/mbras.schema.json). Colunas têm o
+-- mesmo nome dos campos do contrato; NOT NULL sem DEFAULT só existe para
+-- campos obrigatórios no contrato, de modo que todo payload válido da API é
+-- persistível. Colunas exclusivas do DDL (version, normalizações) aparecem
+-- no contrato como campos opcionais ou são puramente de armazenamento.
+-- Reconciliação v0.2.0 (nomes antigos -> contrato): purpose_id ->
+-- processing_purpose_id; valid_until -> expires_at (assessment);
+-- effective_from/until -> valid_from/until (partner); request_id ->
+-- data_subject_request_id; field_paths -> shared_fields; suppression_checked
+-- -> suppression_applied; origin_evidence_ref -> evidence_ref; wave_size ->
+-- record_count; allowlist_version_id -> (field_allowlist_id,
+-- field_allowlist_version).
+-- =====================================================================
 CREATE TABLE processing_purpose (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id       UUID NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
-  code            TEXT NOT NULL,
-  name            TEXT NOT NULL,
-  description     TEXT NOT NULL,
+  code            TEXT NOT NULL CHECK (code <> ''),
+  name            TEXT NOT NULL CHECK (name <> ''),
+  description     TEXT NOT NULL CHECK (description <> ''),
+  data_categories TEXT[] NOT NULL CHECK (cardinality(data_categories) > 0),
+  retention_policy_id UUID REFERENCES retention_policy(id) ON DELETE SET NULL,
+  owner_role      TEXT NOT NULL CHECK (owner_role <> ''),
+  owner_user_id   UUID REFERENCES "user"(id) ON DELETE SET NULL,
   compatible_with_original_purpose BOOLEAN NOT NULL DEFAULT false,
   active          BOOLEAN NOT NULL DEFAULT true,
-  owner_user_id   UUID REFERENCES "user"(id) ON DELETE SET NULL,
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   version         INTEGER NOT NULL DEFAULT 1,
@@ -867,30 +1064,33 @@ CREATE TABLE processing_purpose (
 CREATE INDEX idx_processing_purpose_tenant ON processing_purpose(tenant_id) WHERE active;
 CREATE TRIGGER trg_processing_purpose_touch BEFORE UPDATE ON processing_purpose FOR EACH ROW EXECUTE FUNCTION touch_row();
 
+-- assessed_by é o responsável normativo (usuário, papel ou e-mail funcional);
+-- approved_by é segunda assinatura opcional.
 CREATE TABLE legal_basis_assessment (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id       UUID NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
-  purpose_id      UUID NOT NULL REFERENCES processing_purpose(id) ON DELETE RESTRICT,
+  processing_purpose_id UUID NOT NULL REFERENCES processing_purpose(id) ON DELETE RESTRICT,
   legal_basis     legal_basis_type NOT NULL,
   status          assessment_status NOT NULL DEFAULT 'draft',
-  rationale       TEXT NOT NULL,
-  balancing_test_ref TEXT,
+  rationale       TEXT NOT NULL CHECK (rationale <> ''),
+  safeguards      TEXT[] NOT NULL DEFAULT '{}',
+  evidence_ref    TEXT,
+  balancing_test_ref TEXT CHECK (balancing_test_ref <> ''),
   transparency_notice_ref TEXT,
-  assessed_by     UUID REFERENCES "user"(id) ON DELETE SET NULL,
-  approved_by     UUID REFERENCES "user"(id) ON DELETE SET NULL,
+  assessed_by     TEXT NOT NULL CHECK (assessed_by <> ''),
+  approved_by     TEXT,
   assessed_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-  valid_until     TIMESTAMPTZ,
+  expires_at      TIMESTAMPTZ,
   revoked_at      TIMESTAMPTZ,
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   version         INTEGER NOT NULL DEFAULT 1,
-  CHECK (valid_until IS NULL OR valid_until > assessed_at),
+  CHECK (expires_at IS NULL OR expires_at > assessed_at),
   CHECK (revoked_at IS NULL OR status = 'revoked'),
-  CHECK (legal_basis <> 'legitimate_interest' OR balancing_test_ref IS NOT NULL),
-  CHECK (status <> 'approved' OR approved_by IS NOT NULL)
+  CHECK (legal_basis <> 'legitimate_interest' OR balancing_test_ref IS NOT NULL)
 );
-CREATE INDEX idx_legal_basis_purpose_status ON legal_basis_assessment(purpose_id, status);
-CREATE INDEX idx_legal_basis_validity ON legal_basis_assessment(valid_until) WHERE status = 'approved';
+CREATE INDEX idx_legal_basis_purpose_status ON legal_basis_assessment(processing_purpose_id, status);
+CREATE INDEX idx_legal_basis_validity ON legal_basis_assessment(expires_at) WHERE status = 'approved';
 CREATE TRIGGER trg_legal_basis_assessment_touch BEFORE UPDATE ON legal_basis_assessment FOR EACH ROW EXECUTE FUNCTION touch_row();
 
 CREATE TABLE partner_relationship (
@@ -898,80 +1098,167 @@ CREATE TABLE partner_relationship (
   tenant_id       UUID NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
   partner_organization_id UUID NOT NULL REFERENCES organization(id) ON DELETE RESTRICT,
   role            partner_role NOT NULL,
-  contract_ref    TEXT NOT NULL,
-  dpa_ref         TEXT NOT NULL,
-  effective_from  DATE NOT NULL,
-  effective_until DATE,
+  contract_ref    TEXT NOT NULL CHECK (contract_ref <> ''),
+  dpa_ref         TEXT NOT NULL CHECK (dpa_ref <> ''),
+  valid_from      DATE NOT NULL,
+  valid_until     DATE,
   active          BOOLEAN NOT NULL DEFAULT true,
-  dsar_contact_ref TEXT NOT NULL,
-  retention_period_days INTEGER NOT NULL CHECK (retention_period_days >= 0),
+  dsar_contact_ref TEXT NOT NULL CHECK (dsar_contact_ref <> ''),
+  retention_period_days INTEGER CHECK (retention_period_days >= 0),
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   version         INTEGER NOT NULL DEFAULT 1,
-  CHECK (effective_until IS NULL OR effective_until >= effective_from),
-  UNIQUE (tenant_id, partner_organization_id, role, effective_from)
+  CHECK (valid_until IS NULL OR valid_until >= valid_from),
+  UNIQUE (tenant_id, partner_organization_id, role, valid_from)
 );
 CREATE INDEX idx_partner_relationship_active ON partner_relationship(tenant_id, partner_organization_id) WHERE active;
 CREATE TRIGGER trg_partner_relationship_touch BEFORE UPDATE ON partner_relationship FOR EACH ROW EXECUTE FUNCTION touch_row();
 
+-- FieldAllowlist do contrato = uma linha de field_allowlist (id lógico,
+-- parceiro, finalidade) + uma linha de field_allowlist_version (version ->
+-- version_number, allowed_fields, status, aprovação, vigência). Detalhe por
+-- campo (FieldAllowlist.items) vive em field_allowlist_item. A view
+-- field_allowlist_contract devolve exatamente o formato do contrato.
 CREATE TABLE field_allowlist (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  -- Opcional no contrato: derivado do partner_relationship pelo trigger abaixo.
   tenant_id       UUID NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
   partner_relationship_id UUID NOT NULL REFERENCES partner_relationship(id) ON DELETE CASCADE,
-  purpose_id      UUID NOT NULL REFERENCES processing_purpose(id) ON DELETE RESTRICT,
-  name            TEXT NOT NULL,
+  processing_purpose_id UUID NOT NULL REFERENCES processing_purpose(id) ON DELETE RESTRICT,
+  name            TEXT NOT NULL DEFAULT 'default' CHECK (name <> ''),
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-  UNIQUE (partner_relationship_id, purpose_id, name)
+  UNIQUE (partner_relationship_id, processing_purpose_id, name)
 );
+
+CREATE OR REPLACE FUNCTION enforce_field_allowlist_tenant() RETURNS trigger AS $$
+DECLARE
+  v_partner_tenant UUID;
+  v_purpose_tenant UUID;
+BEGIN
+  SELECT tenant_id INTO v_partner_tenant FROM partner_relationship WHERE id = NEW.partner_relationship_id;
+  SELECT tenant_id INTO v_purpose_tenant FROM processing_purpose WHERE id = NEW.processing_purpose_id;
+  NEW.tenant_id := COALESCE(NEW.tenant_id, v_partner_tenant);
+  IF NEW.tenant_id IS DISTINCT FROM v_partner_tenant
+     OR NEW.tenant_id IS DISTINCT FROM v_purpose_tenant THEN
+    RAISE EXCEPTION 'field_allowlist %: tenant % does not match partner_relationship (%) and processing_purpose (%)',
+      NEW.id, NEW.tenant_id, v_partner_tenant, v_purpose_tenant
+      USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER trg_field_allowlist_tenant
+  BEFORE INSERT OR UPDATE ON field_allowlist
+  FOR EACH ROW EXECUTE FUNCTION enforce_field_allowlist_tenant();
 
 CREATE TABLE field_allowlist_version (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   allowlist_id    UUID NOT NULL REFERENCES field_allowlist(id) ON DELETE CASCADE,
   version_number  INTEGER NOT NULL CHECK (version_number > 0),
   status          allowlist_status NOT NULL DEFAULT 'draft',
-  legal_basis_assessment_id UUID NOT NULL REFERENCES legal_basis_assessment(id) ON DELETE RESTRICT,
-  approved_by     UUID REFERENCES "user"(id) ON DELETE SET NULL,
+  allowed_fields  TEXT[] NOT NULL CHECK (
+    cardinality(allowed_fields) > 0
+    AND array_position(allowed_fields, ''::text) IS NULL
+    AND array_position(allowed_fields, NULL::text) IS NULL
+  ),
+  -- Quando presente, todo sharing_event desta versão precisa citar a mesma avaliação.
+  legal_basis_assessment_id UUID REFERENCES legal_basis_assessment(id) ON DELETE RESTRICT,
+  approved_by     TEXT,
   approved_at     TIMESTAMPTZ,
-  effective_from  TIMESTAMPTZ,
+  effective_from  TIMESTAMPTZ NOT NULL,
   effective_until TIMESTAMPTZ,
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CHECK (status <> 'active' OR (approved_by IS NOT NULL AND approved_at IS NOT NULL AND effective_from IS NOT NULL)),
-  CHECK (effective_until IS NULL OR effective_from IS NULL OR effective_until > effective_from),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (status <> 'active' OR (approved_by IS NOT NULL AND approved_at IS NOT NULL)),
+  CHECK (effective_until IS NULL OR effective_until > effective_from),
   UNIQUE (allowlist_id, version_number)
 );
 CREATE UNIQUE INDEX uq_field_allowlist_one_active ON field_allowlist_version(allowlist_id) WHERE status = 'active';
 CREATE INDEX idx_field_allowlist_version_basis ON field_allowlist_version(legal_basis_assessment_id);
+CREATE TRIGGER trg_field_allowlist_version_touch BEFORE UPDATE ON field_allowlist_version FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
 
 CREATE TABLE field_allowlist_item (
   allowlist_version_id UUID NOT NULL REFERENCES field_allowlist_version(id) ON DELETE CASCADE,
   field_path      TEXT NOT NULL CHECK (field_path <> ''),
   required        BOOLEAN NOT NULL DEFAULT false,
-  transformation TEXT CHECK (transformation IN ('none','mask','tokenize','truncate','aggregate')),
-  justification  TEXT NOT NULL,
+  transformation  allowlist_transformation,
+  justification   TEXT,
   PRIMARY KEY (allowlist_version_id, field_path)
 );
 
+-- Cada item detalha um campo que a versão já autoriza.
+CREATE OR REPLACE FUNCTION enforce_field_allowlist_item_scope() RETURNS trigger AS $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM field_allowlist_version v
+    WHERE v.id = NEW.allowlist_version_id
+      AND NEW.field_path = ANY (v.allowed_fields)
+  ) THEN
+    RAISE EXCEPTION 'field_allowlist_item: field_path % is not in allowed_fields of version %',
+      NEW.field_path, NEW.allowlist_version_id
+      USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER trg_field_allowlist_item_scope
+  BEFORE INSERT OR UPDATE ON field_allowlist_item
+  FOR EACH ROW EXECUTE FUNCTION enforce_field_allowlist_item_scope();
+
+CREATE VIEW field_allowlist_contract AS
+SELECT
+  a.id,
+  a.tenant_id,
+  a.partner_relationship_id,
+  a.processing_purpose_id,
+  a.name,
+  v.legal_basis_assessment_id,
+  v.version_number AS version,
+  v.allowed_fields,
+  v.status,
+  v.approved_by,
+  v.approved_at,
+  v.effective_from,
+  v.effective_until,
+  v.created_at,
+  v.updated_at
+FROM field_allowlist a
+JOIN field_allowlist_version v ON v.allowlist_id = a.id;
+
+COMMENT ON VIEW field_allowlist_contract IS
+  'Tradução explícita DDL -> contrato: uma linha por versão, no formato de FieldAllowlist (items em field_allowlist_item).';
+
+-- Ledger append-only sem payload: referências, campos e digest técnico.
 CREATE TABLE sharing_event (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id       UUID NOT NULL REFERENCES tenant(id) ON DELETE RESTRICT,
   partner_relationship_id UUID NOT NULL REFERENCES partner_relationship(id) ON DELETE RESTRICT,
-  purpose_id      UUID NOT NULL REFERENCES processing_purpose(id) ON DELETE RESTRICT,
+  processing_purpose_id UUID NOT NULL REFERENCES processing_purpose(id) ON DELETE RESTRICT,
   legal_basis_assessment_id UUID NOT NULL REFERENCES legal_basis_assessment(id) ON DELETE RESTRICT,
-  allowlist_version_id UUID NOT NULL REFERENCES field_allowlist_version(id) ON DELETE RESTRICT,
-  subject_ref_hash TEXT NOT NULL CHECK (subject_ref_hash <> ''),
-  correlation_id  TEXT NOT NULL,
-  direction       TEXT NOT NULL CHECK (direction IN ('hub_to_spoke','spoke_to_hub')),
+  field_allowlist_id UUID NOT NULL REFERENCES field_allowlist(id) ON DELETE RESTRICT,
+  field_allowlist_version INTEGER NOT NULL CHECK (field_allowlist_version > 0),
+  shared_fields   TEXT[] NOT NULL CHECK (
+    cardinality(shared_fields) > 0
+    AND array_position(shared_fields, ''::text) IS NULL
+    AND array_position(shared_fields, NULL::text) IS NULL
+  ),
+  record_count    INTEGER NOT NULL CHECK (record_count >= 0),
+  payload_digest  TEXT NOT NULL CHECK (payload_digest <> ''),
   status          sharing_event_status NOT NULL,
-  field_paths     TEXT[] NOT NULL CHECK (cardinality(field_paths) > 0),
-  payload_digest  TEXT,
-  failure_code    TEXT,
+  direction       sharing_direction NOT NULL DEFAULT 'hub_to_spoke',
+  subject_ref_hash TEXT CHECK (subject_ref_hash <> ''),
+  correlation_id  TEXT NOT NULL CHECK (correlation_id <> ''),
   occurred_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  failure_code    TEXT,
   CHECK (status <> 'failed' OR failure_code IS NOT NULL),
-  UNIQUE (tenant_id, correlation_id)
+  -- Idempotência: reenvio com o mesmo correlation_id -> 409 na API.
+  UNIQUE (tenant_id, correlation_id),
+  FOREIGN KEY (field_allowlist_id, field_allowlist_version)
+    REFERENCES field_allowlist_version(allowlist_id, version_number) ON DELETE RESTRICT
 );
-CREATE INDEX idx_sharing_event_subject ON sharing_event(tenant_id, subject_ref_hash, occurred_at DESC);
+CREATE INDEX idx_sharing_event_subject ON sharing_event(tenant_id, subject_ref_hash, occurred_at DESC) WHERE subject_ref_hash IS NOT NULL;
 CREATE INDEX idx_sharing_event_partner ON sharing_event(partner_relationship_id, occurred_at DESC);
-CREATE INDEX idx_sharing_event_purpose ON sharing_event(purpose_id, occurred_at DESC);
+CREATE INDEX idx_sharing_event_purpose ON sharing_event(processing_purpose_id, occurred_at DESC);
 
 CREATE OR REPLACE FUNCTION reject_append_only_change() RETURNS trigger AS $$
 BEGIN
@@ -980,17 +1267,122 @@ END;
 $$ LANGUAGE plpgsql;
 CREATE TRIGGER trg_sharing_event_append_only BEFORE UPDATE OR DELETE ON sharing_event FOR EACH ROW EXECUTE FUNCTION reject_append_only_change();
 
+-- Default-deny no banco: o ledger só aceita eventos com lastro.
+--   * sempre: parceiro, finalidade, avaliação e allowlist pertencem ao mesmo
+--     tenant do evento; a avaliação é da mesma finalidade; a allowlist é do
+--     mesmo parceiro e finalidade; se a versão cita uma avaliação, o evento
+--     cita a mesma;
+--   * eventos que afirmam compartilhamento (authorized, delivered, failed):
+--     versão active e vigente em occurred_at; parceiro ativo e vigente;
+--     avaliação approved e não expirada; shared_fields ⊆ allowed_fields e,
+--     quando houver itens registrados, shared_fields ⊆ field_allowlist_item.
+--   * blocked registra uma negativa e por isso dispensa a segunda parte.
+CREATE OR REPLACE FUNCTION enforce_sharing_event_governance() RETURNS trigger AS $$
+DECLARE
+  v_partner partner_relationship%ROWTYPE;
+  v_purpose processing_purpose%ROWTYPE;
+  v_basis   legal_basis_assessment%ROWTYPE;
+  v_list    field_allowlist%ROWTYPE;
+  v_version field_allowlist_version%ROWTYPE;
+  v_outside TEXT[];
+BEGIN
+  SELECT * INTO v_partner FROM partner_relationship WHERE id = NEW.partner_relationship_id;
+  SELECT * INTO v_purpose FROM processing_purpose WHERE id = NEW.processing_purpose_id;
+  SELECT * INTO v_basis FROM legal_basis_assessment WHERE id = NEW.legal_basis_assessment_id;
+  SELECT * INTO v_list FROM field_allowlist WHERE id = NEW.field_allowlist_id;
+  SELECT * INTO v_version FROM field_allowlist_version
+   WHERE allowlist_id = NEW.field_allowlist_id AND version_number = NEW.field_allowlist_version;
+
+  IF v_partner.id IS NULL OR v_purpose.id IS NULL OR v_basis.id IS NULL
+     OR v_list.id IS NULL OR v_version.id IS NULL THEN
+    RAISE EXCEPTION 'sharing_event %: unknown partner, purpose, assessment or allowlist version', NEW.correlation_id
+      USING ERRCODE = 'foreign_key_violation';
+  END IF;
+
+  IF v_partner.tenant_id <> NEW.tenant_id OR v_purpose.tenant_id <> NEW.tenant_id
+     OR v_basis.tenant_id <> NEW.tenant_id OR v_list.tenant_id <> NEW.tenant_id THEN
+    RAISE EXCEPTION 'sharing_event %: tenant mismatch between event and its governance references', NEW.correlation_id
+      USING ERRCODE = 'check_violation';
+  END IF;
+  IF v_basis.processing_purpose_id <> NEW.processing_purpose_id THEN
+    RAISE EXCEPTION 'sharing_event %: legal_basis_assessment belongs to another processing_purpose', NEW.correlation_id
+      USING ERRCODE = 'check_violation';
+  END IF;
+  IF v_list.partner_relationship_id <> NEW.partner_relationship_id
+     OR v_list.processing_purpose_id <> NEW.processing_purpose_id THEN
+    RAISE EXCEPTION 'sharing_event %: field_allowlist belongs to another partner or purpose', NEW.correlation_id
+      USING ERRCODE = 'check_violation';
+  END IF;
+  IF v_version.legal_basis_assessment_id IS NOT NULL
+     AND v_version.legal_basis_assessment_id <> NEW.legal_basis_assessment_id THEN
+    RAISE EXCEPTION 'sharing_event %: allowlist version is bound to another legal_basis_assessment', NEW.correlation_id
+      USING ERRCODE = 'check_violation';
+  END IF;
+
+  IF NEW.status = 'blocked' THEN
+    RETURN NEW;
+  END IF;
+
+  IF v_version.status <> 'active'
+     OR v_version.effective_from > NEW.occurred_at
+     OR (v_version.effective_until IS NOT NULL AND v_version.effective_until <= NEW.occurred_at) THEN
+    RAISE EXCEPTION 'sharing_event %: allowlist version % is not active and in force at %',
+      NEW.correlation_id, NEW.field_allowlist_version, NEW.occurred_at
+      USING ERRCODE = 'check_violation';
+  END IF;
+  IF NOT v_partner.active
+     OR v_partner.valid_from > NEW.occurred_at::date
+     OR (v_partner.valid_until IS NOT NULL AND v_partner.valid_until < NEW.occurred_at::date) THEN
+    RAISE EXCEPTION 'sharing_event %: partner_relationship is not active and in force', NEW.correlation_id
+      USING ERRCODE = 'check_violation';
+  END IF;
+  IF v_basis.status <> 'approved'
+     OR (v_basis.expires_at IS NOT NULL AND v_basis.expires_at <= NEW.occurred_at) THEN
+    RAISE EXCEPTION 'sharing_event %: legal_basis_assessment is not approved and in force', NEW.correlation_id
+      USING ERRCODE = 'check_violation';
+  END IF;
+
+  SELECT array_agg(f) INTO v_outside
+  FROM unnest(NEW.shared_fields) AS f
+  WHERE f <> ALL (v_version.allowed_fields);
+  IF v_outside IS NOT NULL THEN
+    RAISE EXCEPTION 'sharing_event %: shared_fields outside allowlist: %', NEW.correlation_id, v_outside
+      USING ERRCODE = 'check_violation';
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM field_allowlist_item i WHERE i.allowlist_version_id = v_version.id) THEN
+    SELECT array_agg(f) INTO v_outside
+    FROM unnest(NEW.shared_fields) AS f
+    WHERE NOT EXISTS (
+      SELECT 1 FROM field_allowlist_item i
+      WHERE i.allowlist_version_id = v_version.id AND i.field_path = f
+    );
+    IF v_outside IS NOT NULL THEN
+      RAISE EXCEPTION 'sharing_event %: shared_fields without field_allowlist_item: %', NEW.correlation_id, v_outside
+        USING ERRCODE = 'check_violation';
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER trg_sharing_event_governance
+  BEFORE INSERT ON sharing_event
+  FOR EACH ROW EXECUTE FUNCTION enforce_sharing_event_governance();
+
 CREATE TABLE dsar_propagation (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  request_id      UUID NOT NULL REFERENCES data_subject_request(id) ON DELETE CASCADE,
+  data_subject_request_id UUID NOT NULL REFERENCES data_subject_request(id) ON DELETE CASCADE,
   partner_relationship_id UUID NOT NULL REFERENCES partner_relationship(id) ON DELETE RESTRICT,
   sharing_event_id UUID REFERENCES sharing_event(id) ON DELETE RESTRICT,
   status          dsar_propagation_status NOT NULL DEFAULT 'pending',
-  external_reference TEXT,
+  action          retention_action NOT NULL,
   sent_at         TIMESTAMPTZ,
   acknowledged_at TIMESTAMPTZ,
   fulfilled_at    TIMESTAMPTZ,
   due_at          TIMESTAMPTZ NOT NULL,
+  evidence_ref    TEXT,
+  external_reference TEXT,
   failure_code    TEXT,
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -999,7 +1391,7 @@ CREATE TABLE dsar_propagation (
   CHECK (status <> 'acknowledged' OR acknowledged_at IS NOT NULL),
   CHECK (status <> 'fulfilled' OR fulfilled_at IS NOT NULL),
   CHECK (status <> 'failed' OR failure_code IS NOT NULL),
-  UNIQUE (request_id, partner_relationship_id)
+  UNIQUE (data_subject_request_id, partner_relationship_id)
 );
 CREATE INDEX idx_dsar_propagation_due ON dsar_propagation(status, due_at);
 CREATE TRIGGER trg_dsar_propagation_touch BEFORE UPDATE ON dsar_propagation FOR EACH ROW EXECUTE FUNCTION touch_row();
@@ -1007,7 +1399,7 @@ CREATE TRIGGER trg_dsar_propagation_touch BEFORE UPDATE ON dsar_propagation FOR 
 CREATE TABLE automated_decision (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id       UUID NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
-  purpose_id      UUID NOT NULL REFERENCES processing_purpose(id) ON DELETE RESTRICT,
+  processing_purpose_id UUID NOT NULL REFERENCES processing_purpose(id) ON DELETE RESTRICT,
   legal_basis_assessment_id UUID NOT NULL REFERENCES legal_basis_assessment(id) ON DELETE RESTRICT,
   subject_ref_hash TEXT NOT NULL CHECK (subject_ref_hash <> ''),
   model_ref       TEXT NOT NULL,
@@ -1017,6 +1409,7 @@ CREATE TABLE automated_decision (
   solely_automated BOOLEAN NOT NULL DEFAULT true,
   materially_affects_subject BOOLEAN NOT NULL DEFAULT false,
   review_available BOOLEAN NOT NULL DEFAULT true,
+  review_status   automated_review_status NOT NULL DEFAULT 'not_requested',
   review_requested_at TIMESTAMPTZ,
   reviewed_by     UUID REFERENCES "user"(id) ON DELETE SET NULL,
   reviewed_at     TIMESTAMPTZ,
@@ -1028,28 +1421,33 @@ CREATE TABLE automated_decision (
 CREATE INDEX idx_automated_decision_subject ON automated_decision(tenant_id, subject_ref_hash, occurred_at DESC);
 CREATE INDEX idx_automated_decision_review ON automated_decision(review_requested_at) WHERE reviewed_at IS NULL;
 
+-- assessed_by/assessed_at registram o responsável pela qualificação;
+-- approved_by/approved_at são segunda assinatura opcional.
 CREATE TABLE legacy_import_qualification (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id       UUID NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
   import_batch_id UUID NOT NULL REFERENCES import_batch(id) ON DELETE CASCADE,
-  purpose_id      UUID NOT NULL REFERENCES processing_purpose(id) ON DELETE RESTRICT,
+  processing_purpose_id UUID NOT NULL REFERENCES processing_purpose(id) ON DELETE RESTRICT,
   legal_basis_assessment_id UUID NOT NULL REFERENCES legal_basis_assessment(id) ON DELETE RESTRICT,
-  status          legacy_qualification_status NOT NULL DEFAULT 'pending',
+  status          legacy_qualification_status NOT NULL DEFAULT 'draft',
   origin_verified BOOLEAN NOT NULL DEFAULT false,
-  origin_evidence_ref TEXT,
   purpose_compatible BOOLEAN NOT NULL DEFAULT false,
-  suppression_checked BOOLEAN NOT NULL DEFAULT false,
+  suppression_applied BOOLEAN NOT NULL DEFAULT false,
+  evidence_ref    TEXT,
   wave_number     INTEGER NOT NULL CHECK (wave_number > 0),
-  wave_size       INTEGER NOT NULL CHECK (wave_size > 0),
+  record_count    INTEGER NOT NULL CHECK (record_count >= 0),
   qualified_rows  INTEGER NOT NULL DEFAULT 0 CHECK (qualified_rows >= 0),
   rejected_rows   INTEGER NOT NULL DEFAULT 0 CHECK (rejected_rows >= 0),
-  approved_by     UUID REFERENCES "user"(id) ON DELETE SET NULL,
+  assessed_by     TEXT NOT NULL CHECK (assessed_by <> ''),
+  assessed_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  approved_by     TEXT,
   approved_at     TIMESTAMPTZ,
   notes           TEXT,
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   version         INTEGER NOT NULL DEFAULT 1,
-  CHECK (qualified_rows + rejected_rows <= wave_size),
-  CHECK (status <> 'approved' OR (origin_verified AND purpose_compatible AND suppression_checked AND approved_by IS NOT NULL AND approved_at IS NOT NULL)),
+  CHECK (qualified_rows + rejected_rows <= record_count),
+  CHECK (status <> 'approved' OR (origin_verified AND purpose_compatible AND suppression_applied)),
   UNIQUE (import_batch_id, wave_number)
 );
 CREATE INDEX idx_legacy_qualification_status ON legacy_import_qualification(status, created_at);
@@ -1063,7 +1461,7 @@ CREATE TABLE comparable_property (
   property_id   UUID NOT NULL REFERENCES property(id) ON DELETE CASCADE,
   addr_formatted TEXT,
   area_m2       NUMERIC,
-  price_amount  BIGINT,
+  price_amount  money_amount,
   price_currency currency DEFAULT 'BRL',
   sold_at       DATE,
   source        source_system,
@@ -1078,12 +1476,12 @@ CREATE INDEX idx_comparable_property ON comparable_property(property_id);
 CREATE TABLE price_history (
   id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   property_id   UUID NOT NULL REFERENCES property(id) ON DELETE CASCADE,
-  old_amount    BIGINT,
-  new_amount    BIGINT,
+  old_amount    money_amount,
+  new_amount    money_amount,
   currency      currency NOT NULL DEFAULT 'BRL',
   changed_by    TEXT,
   source_system source_system,
-  trust_tier    SMALLINT,
+  trust_tier    SMALLINT CHECK (trust_tier BETWEEN 1 AND 6),
   reason        TEXT,
   changed_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -1144,7 +1542,7 @@ CREATE TABLE pending_change (
   proposed      JSONB NOT NULL,           -- diff proposto (campo -> novo valor)
   current_snapshot JSONB,                 -- estado atual, para o revisor comparar
   source_system source_system NOT NULL,
-  trust_tier    SMALLINT NOT NULL,
+  trust_tier    SMALLINT NOT NULL CHECK (trust_tier BETWEEN 1 AND 6),
   ingestion_record_id UUID REFERENCES ingestion_record(id) ON DELETE SET NULL,
   state         record_state NOT NULL DEFAULT 'pending_review',  -- pending_review | conflict | rejected
   conflict_reason TEXT,
@@ -1231,14 +1629,20 @@ CREATE INDEX idx_property_full_price ON property_full(asking_price_amount);
 -- Esta view consulta as tabelas base para que revogações e alterações de
 -- exposição tenham efeito imediato. Ela é um limite estático, fail-closed:
 -- somente listings explicitamente públicos, publicados, ativos, não expirados
--- e pertencentes a canais ativos entram. A avaliação contextual completa de
--- ExposurePolicy continua sendo responsabilidade do policy engine.
+-- e pertencentes a canais ativos de natureza pública (website, portal,
+-- paid_ad, landing_page) entram; canais internos ou um-a-um (crm,
+-- broker_network, off_market_pdf, whatsapp, email) nunca alimentam esta view.
+-- A avaliação contextual completa de ExposurePolicy continua sendo
+-- responsabilidade do policy engine.
 --
 -- Garantias estruturais:
 --   - matrícula, PII, documentos e scores internos não são selecionados;
 --   - coordenadas públicas nunca excedem duas casas decimais;
 --   - address_display = 'hidden' remove geografia e nome do edifício;
+--   - address_display = 'approximate' remove o nome do edifício (que
+--     revelaria o endereço exato) e mantém cidade/bairro/coordenada reduzida;
 --   - preço aparece somente quando price_display = 'visible'.
+-- O contrato JSON desta linha é PropertyPublic (schema/mbras.schema.json).
 -- =====================================================================
 CREATE VIEW property_public AS
 SELECT
@@ -1275,7 +1679,8 @@ SELECT
   CASE WHEN l.address_display = 'hidden' THEN NULL
        ELSE round(COALESCE(u.addr_longitude, b.addr_longitude)::numeric, 2)::double precision END
     AS longitude_approx,
-  CASE WHEN l.address_display = 'hidden' THEN NULL ELSE b.name END AS building_name,
+  CASE WHEN l.address_display = 'hidden' OR l.address_display = 'approximate'
+       THEN NULL ELSE b.name END AS building_name,
   b.amenities,
   GREATEST(p.updated_at, u.updated_at, b.updated_at, l.updated_at) AS updated_at
 FROM property p
@@ -1296,6 +1701,7 @@ JOIN LATERAL (
     AND candidate.listing_status = 'published'
     AND candidate.record_state = 'active'
     AND channel.active = true
+    AND channel.channel_type IN ('website', 'portal', 'paid_ad', 'landing_page')
     AND (candidate.expires_at IS NULL OR candidate.expires_at > CURRENT_TIMESTAMP)
   ORDER BY candidate.updated_at DESC, candidate.id DESC
   LIMIT 1
@@ -1305,6 +1711,6 @@ WHERE p.published = true
   AND p.property_status NOT IN ('draft', 'off_market', 'archived');
 
 COMMENT ON VIEW property_public IS
-  'Limite público minimizado. Exige listing público explícito; sem matrícula, coordenadas exatas, PII ou scores internos. A política contextual ainda deve ser avaliada pelo policy engine.';
+  'Limite público minimizado. Exige listing público explícito em canal público ativo; sem matrícula, coordenadas exatas, PII ou scores internos; building_name só com address_display = full. A política contextual ainda deve ser avaliada pelo policy engine.';
 
 COMMIT;

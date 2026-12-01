@@ -3,13 +3,78 @@
 ## Padrão aberto, governança e plano de implementação para dados imobiliários no Brasil
 
 **Versão:** v0.2  
-**Status:** normativo — aceito via [PIBRAS-RFC-001](rfcs/accepted-001-v0.2-reconciliation.md)  
-**Data:** 19 de junho de 2026  
+**Status:** Aceito via [PIBRAS-RFC-001](rfcs/accepted-001-v0.2-reconciliation.md). Padrão normativo vigente.  
+**Data de aceitação:** 2026-08-21  
+**Redação original:** 2026-06-19 · **Última revisão editorial:** 2026-12-01 (consistência pós-aceitação, sem mudança de contrato)  
 **Base:** revisão do documento `PIBRAS_conceitos_completos.md`, incorporando feedback estratégico, lacunas técnicas e considerações de implementação.
 
-> Aceito como padrão vigente via PIBRAS-RFC-001 (2026-08-21). Substitui a
-> baseline técnica v0.1.0 como fonte de verdade; o De/Para permanece em
-> `mappings/v0.1.0-code-to-v0.2.md`.
+> **Fonte normativa vigente.** Este documento, junto com os normativos
+> complementares (`exposure-policy.md`, `lgpd.md`, `privacy-operations.md`,
+> `entity-resolution.md`), é a única fonte normativa do PIBRAS. Ele substitui a
+> baseline técnica v0.1.0. `docs/PROPERTY-STANDARD-v0.1.md` passa a ser
+> baseline histórica / compatibilidade v1 e não decide conflitos (ver
+> [`VERSIONING.md`](VERSIONING.md)). O De/Para está em
+> `mappings/v0.1.0-code-to-v0.2.md`, e a migração em
+> [`migrations/v0.1.0-to-v0.2.md`](migrations/v0.1.0-to-v0.2.md).
+
+---
+
+# 0. Como ler este documento
+
+## 0.1 Convenção normativa
+
+As palavras-chave **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT** e **MAY**
+seguem a BCP 14 ([RFC 2119](https://www.rfc-editor.org/rfc/rfc2119) e
+[RFC 8174](https://www.rfc-editor.org/rfc/rfc8174)). Elas têm força normativa
+quando aparecem em maiúsculas.
+
+Na prosa em português das **seções normativas** (§0.2):
+
+| Expressão | Equivale a |
+|---|---|
+| "deve", "precisa", "é obrigatório" | MUST |
+| "não deve", "não pode", "é proibido" | MUST NOT |
+| "recomenda-se", "deveria", "recomendado" | SHOULD |
+| "não se recomenda", "evitar" | SHOULD NOT |
+| "pode", "opcional" | MAY |
+
+Nas **seções informativas**, essas expressões não têm força normativa. Elas
+descrevem estratégia, posicionamento ou intenção.
+
+[`privacy-operations.md`](privacy-operations.md) usa uma taxonomia própria:
+**MUST** (requisito da LGPD), **POLICY-SHALL** (controle mínimo adotado pelo
+PIBRAS), **SHOULD** e **MAY**. Para alegar conformidade com o PIBRAS,
+**MUST** e **POLICY-SHALL** daquele documento são vinculantes como MUST da BCP
+14. **SHOULD** e **MAY** têm o mesmo sentido nos dois documentos.
+
+## 0.2 Seções normativas e informativas
+
+| Seção | Natureza | Observação |
+|---|---|---|
+| §1 Resumo executivo | Informativa | |
+| §2 Posicionamento | Informativa | §2.5 registra a decisão de identidade; a regra vigente está em `GOVERNANCE.md` |
+| §3 Governança aberta | Informativa | As regras vinculantes estão em `GOVERNANCE.md` e `RFC_PROCESS.md` |
+| §4 Relação com padrões existentes | Informativa | Os mapeamentos executáveis ficam em `mappings/`; ver o bloqueio RESO em §4.1 |
+| §5 Modelo de dados canônico | **Normativa** | |
+| §6 Property e Listing | **Normativa** | |
+| §7 Privacidade, LGPD e autorização | **Normativa** | Complementada por `lgpd.md`, `privacy-operations.md` e `exposure-policy.md` |
+| §8 Importação, migração e entity resolution | **Normativa** | Complementada por `entity-resolution.md` |
+| §9 Distribuição e feeds | **Normativa** | |
+| §10 PIBRAS Match e Intelligence | Informativa | Camadas opcionais; nenhuma é exigida para conformidade |
+| §11 Arquitetura de referência | Informativa | Stack recomendada, não obrigatória |
+| §12 Modelo open-core | Informativa | A regra de conflito de interesses vinculante está em `GOVERNANCE.md` |
+| §13 Repositórios sugeridos | Informativa | |
+| §14 MVP revisado | Informativa, **exceto §14.5** | §14.5 (suíte de conformidade) é normativa; §14.2 traz o status dos entregáveis |
+| §15 Roadmap de 90 dias | Informativa / histórica | |
+| §16 Decisões antes do lançamento | Informativa | Registro de decisões |
+| §17–§19 Texto institucional, manifesto, princípios | Informativa | |
+| §20 Estado do repositório | Informativa | |
+| §21 Referências | Informativa | |
+
+Em conflito entre uma seção informativa e uma normativa, prevalece a
+normativa. Os contratos executáveis (`schema/`, `types/`, `db/`,
+`openapi.yaml`) implementam as seções normativas, e uma divergência entre eles
+é defeito (`VERSIONING.md`).
 
 ---
 
@@ -84,19 +149,42 @@ PIBRAS não deve ser posicionado como:
 
 **O PIBRAS, Portfólio Imobiliário do Brasil, é uma iniciativa aberta para criar um padrão nacional de dados imobiliários, conectando sistemas, portais, CRMs, incorporadoras, imobiliárias e desenvolvedores em torno de uma linguagem comum, com governança, segurança e interoperabilidade desde a origem.**
 
-## 2.5 Identidade institucional a decidir
+## 2.5 Identidade institucional (decidida em 2026-07-10)
 
-Antes de qualquer lançamento público, é necessário decidir quem assina a iniciativa inicial:
+**Decisão registrada** no gate `identity` de `governance/release-policy.yaml`
+(2026-07-10). O padrão é publicado sob identidade própria:
+
+- organização GitHub `pibras` (`https://github.com/pibras/pibras`);
+- host canônico `https://pibras.ibvi.ai`.
+
+Os patrocinadores fundadores, entre eles a IBVI como patrocinadora técnica,
+são patrocinadores iniciais e primeiros casos de uso. Não são donos do
+vocabulário.
+
+O host fica sob o domínio `ibvi.ai`, associado à patrocinadora técnica. Por
+isso a neutralidade hoje é **de processo** (licença aberta, RFC público,
+organização dedicada, regra de conflito de interesses) e **não de
+infraestrutura**. `GOVERNANCE.md` (§Regra institucional e identidade neutra)
+documenta isso e registra os compromissos de transição.
+
+Opções que foram avaliadas antes da decisão:
 
 - o patrocinador fundador como idealizador e primeiro usuário;
-- IBVI como patrocinadora técnica, caso a camada de valuation, AVM, liquidez e inteligência comercial venha dela;
-- uma entidade neutra ou grupo de trabalho, caso a ambição seja adoção por concorrentes e fornecedores externos.
+- a IBVI como patrocinadora técnica, caso a camada de valuation, AVM, liquidez e inteligência comercial venha dela;
+- uma entidade neutra ou grupo de trabalho, caso a ambição seja a adoção por concorrentes e fornecedores externos.
 
-O ponto crítico: se o PIBRAS parecer controlado por uma única brokerage, fornecedores e concorrentes terão menos incentivo para adotar. A melhor narrativa é:
+O ponto crítico continua válido: se o PIBRAS parecer controlado por uma única brokerage, fornecedores e concorrentes terão menos incentivo para adotar. A melhor narrativa é:
 
 **PIBRAS nasce de uma necessidade real de mercado, com um primeiro patrocinador, mas deve operar sob governança aberta e neutra.**
 
-Recomendação objetiva: criar a organização pública do padrão sob uma identidade neutra, com os patrocinadores fundadores (incluindo IBVI) como patrocinadores iniciais e primeiros casos de uso, não como donos fechados do vocabulário. A neutralidade deve aparecer no GitHub, no processo de RFC, na licença e na composição mínima do Working Group.
+A neutralidade deve aparecer no GitHub, no processo de RFC, na licença e na composição mínima do Working Group. Situação em 2026-12-01:
+
+- **GitHub:** atendido, com a organização `pibras`.
+- **Processo de RFC:** atendido (`RFC_PROCESS.md`).
+- **Licença:** atendido (Apache-2.0 + CC BY 4.0).
+- **Composição:** **não atendido**. Há um único mantenedor, e o Working Group
+  ainda não foi constituído. A transição para dois ou mais mantenedores
+  independentes é pré-requisito da v1.0.0 (`GOVERNANCE.md`).
 
 ---
 
@@ -141,14 +229,25 @@ Cada mudança relevante deve explicar:
 - exemplos de payload;
 - impacto em privacidade e segurança.
 
-## 3.3 Licenças propostas
+O processo vinculante, com estados, nomenclatura, critérios de aceitação,
+janela pública e quórum, está em [`RFC_PROCESS.md`](../RFC_PROCESS.md). Ele foi
+exercido pela primeira vez na PIBRAS-RFC-001.
 
-Modelo inicial recomendado:
+## 3.3 Licenças adotadas
 
-- **Apache-2.0** para código, schemas, SDKs e implementações de referência.
-- **CC BY 4.0** para documentação, especificação textual e guias.
+Adotadas em 2026-08-23 no gate `legal` de `governance/release-policy.yaml`:
 
-A decisão exata deve ser validada juridicamente, mas a direção é importante: permitir adoção comercial ampla sem transformar o padrão em propriedade operacional de um único fornecedor.
+- **Apache-2.0** para código, schemas, SDKs, validadores e implementações de referência (`LICENSE-CODE`).
+- **CC BY 4.0** para documentação, especificação textual e guias (`LICENSE-DOCS`).
+
+O licenciante e a forma de atribuição estão em `LICENSE`, e o mapa por caminho
+em `licenses/APPLICABILITY.md`. A direção da escolha continua sendo permitir
+adoção comercial ampla sem transformar o padrão em propriedade operacional de
+um único fornecedor.
+
+A adoção foi uma aprovação do mantenedor, **sem parecer jurídico externo**. O
+parecer independente (licenças, política de patentes do texto normativo, DCO e
+crosswalk RESO) é pré-requisito da v1.0.0 (`GOVERNANCE.md`).
 
 ## 3.4 Compatibilidade e certificação
 
@@ -170,6 +269,17 @@ No MVP, isso não precisa virar certificação formal. Basta uma checklist públ
 PIBRAS não deve reinventar tudo do zero. Ele deve funcionar como um **perfil brasileiro de interoperabilidade imobiliária**, com mapeamentos claros para padrões e formatos existentes.
 
 ## 4.1 RESO
+
+> **Status em 2026-12-01: BLOQUEADO por questão jurídica.** O RESO EULA veda
+> usar o RESO Standard "to create a derivative work as a technical standard".
+> Publicar um crosswalk PIBRAS↔RESO, que reproduz valores de enum RESO, dentro
+> de um padrão aberto sob Apache-2.0 / CC BY 4.0 parece recair nessa vedação.
+> Por isso **nenhum crosswalk RESO executável é publicado** e nenhum valor RESO
+> é reproduzido. As intenções de mapeamento desta seção e o entregável 8 de
+> §14.2 ficam suspensos até haver parecer jurídico ou autorização escrita da
+> RESO. Registro de decisão e alternativas em
+> [`mappings/reso-to-pibras.md`](../mappings/reso-to-pibras.md); questão
+> aberta 4 da PIBRAS-RFC-001.
 
 RESO Data Dictionary é a principal referência internacional para padronização de dados imobiliários, especialmente em mercados com MLS.
 
@@ -259,6 +369,8 @@ types/mbras.ts
 README.md
 ```
 
+Hoje esses caminhos contêm o contrato **v0.2**. `schema/mbras.schema.json` e `types/mbras.ts` mantêm o nome como caminhos de compatibilidade v1 até a v2.0 (ver `VERSIONING.md`). Os artefatos v0.1.0 originais estão na tag `pibras-baseline`.
+
 Esses artefatos não devem ser descartados. Em dois pontos, eles tomaram decisões melhores do que o documento fundador e melhores do que a primeira redação da v0.2:
 
 ```txt
@@ -285,7 +397,7 @@ O arquivo de reconciliação **já foi publicado** dentro do projeto atual:
 mappings/v0.1.0-code-to-v0.2.md
 ```
 
-Ele diz, campo por campo, o que permanece, o que é renomeado, o que vira extensão e o que exige migração. As entidades-alvo desta reconciliação (`external_ids[]`, `Organization`, `Tenant`, `Party`, `Ownership`, `Geography`, `ExposurePolicy`, `DataSubjectRequest`) **já estão implementadas** em `schema/mbras.schema.json`, `types/mbras.ts` e `db/schema.sql`, e o corpus de conformidade em `tests/golden/` é verificado pelo runner `scripts/validate_conformance.py`. Portanto a v0.2 não é mais um alvo puramente futuro: a baseline técnica já a antecipa, e a promoção a padrão estável depende do rito de RFC (ver `VERSIONING.md` e `RFC_PROCESS.md`), não de reimplementação.
+Ele diz, campo por campo, o que permanece, o que é renomeado, o que vira extensão e o que exige migração. As entidades-alvo desta reconciliação (`external_ids[]`, `Organization`, `Tenant`, `Party`, `Ownership`, `Geography`, `ExposurePolicy`, `DataSubjectRequest`) **já estão implementadas** em `schema/mbras.schema.json`, `types/mbras.ts` e `db/schema.sql`, e o corpus de conformidade em `tests/golden/` é verificado pelo runner `scripts/validate_conformance.py`. A promoção a padrão vigente **foi concluída** via PIBRAS-RFC-001 (2026-08-21), seguindo `VERSIONING.md` e `RFC_PROCESS.md`, sem reimplementação. As mudanças de contrato entre v0.1.0 e v0.2 estão em [`migrations/v0.1.0-to-v0.2.md`](migrations/v0.1.0-to-v0.2.md).
 
 ## 5.1 Princípio
 
@@ -577,6 +689,11 @@ Campos de maior cuidado:
 - histórico de negociação.
 
 Esta lista é normativa e **legível por máquina**: cada campo é marcado no `schema/mbras.schema.json` com `x-pii: true` e `x-sensitivity` (ex.: `Owner.tax_id`, `Party.tax_id`, `Property.min_accepted_price`). Geradores de projeção e de feed devem derivar os campos sensíveis dessas anotações, não de uma lista paralela em prosa. A cobertura de `x-pii` deve ser expandida até cobrir todos os itens acima.
+
+> **Status (2026-12-01): cobertura parcial.** `schema/mbras.schema.json` tem 4
+> campos anotados com `x-pii: true` para os 13 itens desta lista. Até a
+> cobertura ficar completa, a lista em prosa continua sendo a referência
+> normativa dos campos sensíveis. Ver §14.2.1, item 6.
 
 ## 7.2 Bases de desenho
 
@@ -1273,6 +1390,43 @@ Distribuir para site, CRM ou portal
 19. Documentação pública mínima
 ```
 
+### 14.2.1 Status dos entregáveis (2026-12-01)
+
+Esta tabela separa o que é norma (§0.2) do que foi entregue. Os rótulos são:
+
+- **Entregue:** o artefato existe e é verificado.
+- **Parcial:** parte do escopo existe.
+- **Bloqueado:** há impedimento externo registrado.
+- **Futuro:** não iniciado.
+
+| # | Entregável | Status | Evidência / lacuna |
+|---|---|---|---|
+| 1 | Manifesto e posicionamento | Entregue | §17–§19 |
+| 2 | Governança e licença inicial | Entregue, com ressalvas | `GOVERNANCE.md`, `RFC_PROCESS.md`, `MAINTAINERS.md`, `LICENSE`. Ressalvas: um único mantenedor e nenhum parecer jurídico externo, ambos pré-requisitos da v1.0.0 |
+| 3 | De/Para v0.1.0-code → v0.2 | Entregue | `mappings/v0.1.0-code-to-v0.2.md`; `docs/migrations/v0.1.0-to-v0.2.md` |
+| 4 | Money em centavos + currency | Entregue | `Money` no schema; `*_amount BIGINT` + `*_currency` no DDL; fixtures `money.centavos.expected.json` e `property.invalid-money.json` |
+| 5 | Unit como âncora de deduplicação | Entregue | `unit` e `dedupe_review_state` no DDL; `entity-resolution.md`; fixtures `unit.*` |
+| 6 | JSON Schema das entidades do MVP | Entregue; anotação de PII **parcial** | `schema/mbras.schema.json`. Só 4 campos têm `x-pii: true` para os 13 itens de §7.1 |
+| 7 | OpenAPI inicial | Entregue | `openapi.yaml`; `scripts/validate_openapi.py` e `openapi-spec-validator` em CI |
+| 8 | Mapeamento RESO → PIBRAS | **Bloqueado** (jurídico) | §4.1; `mappings/reso-to-pibras.md` |
+| 9 | Mapeamento schema.org → PIBRAS | Entregue | `mappings/schema-org-to-pibras.md`; `scripts/export_schema_org.py`; fixtures `schema-org.*` com round-trip no runner |
+| 10 | Modelo de PortalFeed | Parcial | Fixture `portal-feed.valid.xml`, `mappings/portal-feed-notes.md` e gerador `src/distribution/portal-xml-generator.ts`. Não há entidade `PortalFeed` no schema |
+| 11 | Importador CSV/Excel/XML simples | Parcial | `src/ingestion/mappers/` (CSV genérico, Kenlo, XML ZAP) e CLI `import-csv`, `import-kenlo`, `import-xml`. Excel só aparece como valor de `source_system`, sem parser dedicado |
+| 12 | ImportMapping com revisão humana | Parcial | Entidade `ImportMapping` e fila `pending_change`. Não há fluxo de revisão de mapping na implementação de referência |
+| 13 | Deduplicação básica com thresholds e logs | Parcial | `src/dedupe/`; thresholds em §8.3/`entity-resolution.md`; fixture `unit.dedupe-review-band.json`. A persistência do log de decisão não foi verificada |
+| 14 | ExposurePolicy com schema e default-deny | Entregue | `ExposurePolicy` (com `priority`, `default_decision`); `src/policy/evaluator.ts`; runner; `exposure-policy.default-deny.json`; `property_public` fail-closed. `PolicyDecisionResult`/`applied_rule_ids` ainda ausentes |
+| 15 | API de units, properties e listings | Parcial | O contrato existe em `openapi.yaml`. O servidor de referência (`src/api/server.ts`) expõe ingestão, dedupe, survivorship, política, CRM e feed, mas não CRUD de units, properties e listings |
+| 16 | Exportador de feed para um canal inicial | Entregue (referência) | `src/distribution/portal-xml-generator.ts`, `feed-dispatcher.ts`; `POST /api/v1/feeds/portal` |
+| 17 | Relatório de qualidade de importação | Parcial | Contadores em `import_batch` (`total_rows`, `invalid_rows`, `duplicates_found`, `conflicts_found`); sem gerador de relatório |
+| 18 | Corpus de testes golden | Entregue | `tests/golden/`: 27 fixtures mais o índice `conformance-cases.json`; `scripts/validate_conformance.py` em CI |
+| 19 | Documentação pública mínima | Parcial | Documentação no repositório público. A publicação em `pibras.ibvi.ai` não foi verificada |
+
+Nenhum entregável está classificado como **Futuro**: todos estão pelo menos
+parcialmente endereçados ou bloqueados. As lacunas parciais não alteram a
+norma. A norma (§5–§9, §14.5) define o que uma implementação compatível deve
+fazer, e esta tabela registra até onde a implementação de referência e os
+artefatos deste repositório chegaram.
+
 ## 14.3 Entidades do MVP revisado
 
 ```txt
@@ -1341,6 +1495,9 @@ Cada implementação compatível deve conseguir:
 
 # 15. Roadmap de 90 dias
 
+> Seção informativa e histórica: registra o plano traçado na redação original
+> (2026-06-19). O que foi entregue está em §14.2.1 e no `CHANGELOG.md`.
+
 ## 15.1 Primeiros 30 dias
 
 - decidir patrocinador institucional inicial;
@@ -1383,18 +1540,20 @@ Cada implementação compatível deve conseguir:
 
 # 16. Decisões obrigatórias antes do lançamento público
 
-```txt
-1. Quem assina a iniciativa inicial: Resolvido: organização neutra Ibvi (`pibras.ibvi.ai`), aprovado por Ronaldo em 2026-07-10.
-2. Qual licença será usada para spec, docs, schemas e código?
-3. Qual será o processo de RFC?
-4. O padrão será hospedado em organização neutra no GitHub?
-5. Qual será o primeiro formato de portal/feed a suportar?
-6. Qual CRM ou sistema será o primeiro conector?
-7. Qual será a política mínima de LGPD e retenção?
-8. Quais campos são obrigatórios no core?
-9. Quais campos entram como extensão?
-10. Onde termina o padrão aberto e começa o produto comercial?
-```
+Registro de decisões (seção informativa). Situação em 2026-12-01:
+
+| # | Decisão | Situação |
+|---|---|---|
+| 1 | Quem assina a iniciativa inicial? | **Resolvido** (2026-07-10, gate `identity`): identidade própria `pibras` / `pibras.ibvi.ai`, com os patrocinadores como patrocinadores iniciais. A natureza da neutralidade está em §2.5 e `GOVERNANCE.md` |
+| 2 | Qual licença para spec, docs, schemas e código? | **Resolvido** (2026-08-23, gate `legal`): Apache-2.0 + CC BY 4.0 (§3.3). O parecer jurídico externo continua pendente e é pré-requisito da v1.0.0 |
+| 3 | Qual será o processo de RFC? | **Resolvido**: `RFC_PROCESS.md`, exercido pela PIBRAS-RFC-001 (2026-08-21) e formalizado com critérios de aceitação e quórum (2026-12-01) |
+| 4 | O padrão será hospedado em organização neutra no GitHub? | **Resolvido**: `https://github.com/pibras/pibras` |
+| 5 | Qual será o primeiro formato de portal/feed? | Parcial: o fixture `portal-feed.valid.xml` e o gerador de referência cobrem um XML de portal; nenhum formato foi declarado oficialmente como o primeiro suportado |
+| 6 | Qual CRM ou sistema será o primeiro conector? | Parcial: há mapeadores de referência (Kenlo, XML ZAP) e sincronização com Twenty CRM em `src/`, sem declaração formal de primeiro conector |
+| 7 | Qual a política mínima de LGPD e retenção? | **Resolvido**: §7, `lgpd.md`, `privacy-operations.md` e entidade `RetentionPolicy` |
+| 8 | Quais campos são obrigatórios no core? | **Resolvido**: `required` em `schema/mbras.schema.json`, com paridade Zod/DDL verificada em CI |
+| 9 | Quais campos entram como extensão? | Parcial: `external_ids[]` namespaced; não há mecanismo geral de extensão definido |
+| 10 | Onde termina o padrão aberto e começa o produto comercial? | **Resolvido** como regra: §12 e a política de conflito de interesses de `GOVERNANCE.md` |
 
 ---
 
@@ -1462,56 +1621,57 @@ O PIBRAS é o Portfólio Imobiliário do Brasil: uma infraestrutura aberta para 
 
 ---
 
-# 20. Próxima ação recomendada
+# 20. Estado do repositório e próximas ações
 
-A etapa de reconciliação dentro do projeto atual **já foi entregue**: README, LICENSE, governança, mappings, schema/tipos/DDL, exemplos, corpus golden e o runner de conformidade existem. A árvore real do repositório é:
+A reconciliação e a aceitação estão **concluídas**: a v0.2 foi aceita via PIBRAS-RFC-001 em 2026-08-21. A árvore do repositório em 2026-12-01, resumida (o mapa completo está em `docs/REPOSITORY.md`):
 
 ```txt
-README.md
-LICENSE
-GOVERNANCE.md
-RFC_PROCESS.md
-AGENTS.md
+README.md                    # índice de autoridade
+GOVERNANCE.md  RFC_PROCESS.md  MAINTAINERS.md  CONTRIBUTING.md  SECURITY.md  CHANGELOG.md
+AGENTS.md                    # instruções para ferramentas de automação
+LICENSE                      # aviso dual + licenciante
+LICENSE-CODE                 # Apache-2.0 (verbatim)
+LICENSE-DOCS                 # CC BY 4.0 (verbatim)
+licenses/
+  APPLICABILITY.md  PROVENANCE.json  Apache-2.0.txt  CC-BY-4.0.txt
+governance/
+  release-policy.yaml  plan-lock.json
+openapi.yaml                 # OpenAPI 3.1 de referência
 schema/
-  mbras.schema.json          # JSON Schema 2020-12 com $defs (todas as entidades num único arquivo)
+  mbras.schema.json          # JSON Schema 2020-12 com $defs (caminho de compatibilidade v1)
+  release-policy.schema.json
 types/
-  mbras.ts                   # schemas Zod + tipos TypeScript inferidos
+  mbras.ts                   # schemas Zod + tipos TypeScript (caminho de compatibilidade v1)
 db/
-  schema.sql                 # DDL Postgres
+  schema.sql                 # DDL Postgres de referência
 examples/
   property.sample.json
 mappings/
-  v0.1.0-code-to-v0.2.md
-  reso-to-pibras.md
-  schema-org-to-pibras.md
-  portal-feed-notes.md
+  v0.1.0-code-to-v0.2.md  schema-org-to-pibras.md  reso-to-pibras.md  portal-feed-notes.md
+src/                         # implementação de referência
+  api/  cli/  dedupe/  distribution/  ingestion/  media/  policy/  survivorship/
+scripts/
+  validate_conformance.py    # runner: JSON Schema + ExposurePolicy + projeção + feed + schema.org
+  validate_openapi.py  export_schema_org.py
+  check_contract_parity.py  check_domain_invariants.py
+  check_identity.py  validate_release_policy.py
+  qa/
 tests/
   README.md
-  golden/
-    conformance-cases.json
-    property.valid.json
-    property.invalid-money.json
-    money.centavos.expected.json
-    listing.public-masked.json
-    exposure-policy.default-deny.json
-    data-subject-request.valid.json
-    import-row.pending-change.json
-    pending-change.external-overwrite.json
-    unit.duplicate-candidate.json
-    portal-feed.valid.xml
-scripts/
-  validate_conformance.py    # runner: JSON Schema + avaliação de ExposurePolicy + feed + índice de casos
+  golden/                    # 27 fixtures + conformance-cases.json
+  contracts/                 # gates de paridade e de política de release
+  postgres/property_public.sql
+  types/                     # testes TypeScript
 docs/
-  PIBRAS-STANDARD-v0.1.md
-  PROPERTY-STANDARD-v0.1.md
-  PIBRAS-STANDARD-v0.2.md
-  VERSIONING.md
-  lgpd.md
-  exposure-policy.md
-  entity-resolution.md
+  PIBRAS-STANDARD-v0.2.md    # normativo vigente
+  exposure-policy.md  lgpd.md  privacy-operations.md  entity-resolution.md
+  VERSIONING.md  REPOSITORY.md
+  rfcs/  migrations/  plans/  profiles/  vision/
+  PIBRAS-STANDARD-v0.1.md  PROPERTY-STANDARD-v0.1.md  REVIEW.md  REVIEW-FOLLOWUP.md   # históricos
+.github/workflows/ci.yml
 ```
 
-Decisões de implementação que diferem do esboço inicial deste rascunho:
+Decisões de implementação que diferem do esboço inicial deste documento:
 
 - **Schema único** `schema/mbras.schema.json` com `$defs`, em vez de um diretório `schemas/` com um arquivo por entidade.
 - **Um exemplo canônico** (`examples/property.sample.json`) em vez de vários `*.example.json`.
@@ -1519,9 +1679,23 @@ Decisões de implementação que diferem do esboço inicial deste rascunho:
 - **Runners de verificação** em `scripts/`: `validate_conformance.py` valida cada `payload` contra o `schema_ref`, avalia as `expected_decisions` da `ExposurePolicy` e barra vazamento de preço no feed; `validate_openapi.py` valida a estrutura mínima do OpenAPI e seus `$ref`.
 - `docs/manifesto.md` e `docs/mvp.md` **não foram criados**; manifesto e MVP vivem nas seções deste documento (§18 e §14).
 
-Ainda pendente para promover a v0.2 estável (detalhamento em `docs/REVIEW-FOLLOWUP.md`): RFC formal e transição para o estado "Aceito"; ampliar a superfície OpenAPI além do mínimo; e `PolicyDecisionResult`/`applied_rule_ids` no schema.
+A RFC formal e a transição para "Aceito" foram **concluídas** (PIBRAS-RFC-001, 2026-08-21).
 
-Isso impede que v0.1, v0.1.0 técnica e v0.2 continuem divergindo, e deixa explícito o que falta antes do corte de um padrão estável.
+**Pendências pós-aceitação.** Nenhuma bloqueia a v0.2 vigente. O status de cada item está em `docs/REVIEW-FOLLOWUP.md` (§Encerramento) e em §14.2.1.
+
+- `PolicyDecisionResult`/`applied_rule_ids` no schema (§7.4).
+- Cobertura completa de `x-pii` (§7.1).
+- Precisão de `AuditEvent.id`: `integer` no schema/Zod e `BIGINT` no DDL.
+- Ampliar a superfície OpenAPI e a API de referência além do mínimo.
+- Data de descontinuação de `Owner`/`property_owners` em favor de `Party`/`Ownership`.
+- Crosswalk RESO, bloqueado por questão jurídica (§4.1).
+
+**Pré-requisitos para v1.0.0**, detalhados em `GOVERNANCE.md`:
+
+- dois ou mais mantenedores independentes;
+- parecer jurídico externo;
+- evidência de interoperabilidade externa;
+- release assinado.
 
 ---
 

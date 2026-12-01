@@ -1,16 +1,82 @@
 {
   "name": "pibras-standard",
-  "version": "0.1.0",
+  "version": "0.2.0",
+  "description": "Padrão aberto PIBRAS de dados imobiliários: JSON Schema, tipos Zod/TypeScript, OpenAPI e implementação de referência.",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pibras/pibras.git"
+  },
+  "homepage": "https://github.com/pibras/pibras#readme",
+  "bugs": {
+    "url": "https://github.com/pibras/pibras/issues"
+  },
+  "keywords": [
+    "pibras",
+    "real-estate",
+    "imoveis",
+    "json-schema",
+    "zod",
+    "openapi",
+    "lgpd"
+  ],
   "engines": {
     "node": "22.22.3",
     "npm": "10.9.8"
   },
   "packageManager": "npm@10.9.8",
+  "main": "./dist/types/mbras.js",
+  "types": "./dist/types/mbras.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/mbras.d.ts",
+      "default": "./dist/types/mbras.js"
+    },
+    "./types": {
+      "types": "./dist/types/mbras.d.ts",
+      "default": "./dist/types/mbras.js"
+    },
+    "./schema": "./schema/mbras.schema.json",
+    "./openapi.yaml": "./openapi.yaml",
+    "./cli": {
+      "types": "./dist/src/cli/pibras-cli.d.ts",
+      "default": "./dist/src/cli/pibras-cli.js"
+    },
+    "./reference": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "pibras": "./src/cli/pibras-cli.ts"
+  },
+  "files": [
+    "dist/",
+    "schema/",
+    "types/",
+    "src/",
+    "openapi.yaml",
+    "examples/",
+    "LICENSE",
+    "LICENSE-CODE",
+    "LICENSE-DOCS",
+    "licenses/APPLICABILITY.md",
+    "licenses/PROVENANCE.json"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test:types": "node --experimental-strip-types --test tests/types/*.test.ts",
+    "test": "npm run typecheck && npm run test:types",
+    "build": "tsc -p tsconfig.build.json",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "prepack": "npm run clean && npm run build",
     "export:types-manifest": "node --experimental-strip-types scripts/export_types_manifest.ts",
     "cli": "node --experimental-strip-types src/cli/pibras-cli.ts",
     "serve": "node --experimental-strip-types src/api/server.ts"

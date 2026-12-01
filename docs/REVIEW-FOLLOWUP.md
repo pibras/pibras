@@ -2,6 +2,10 @@
 
 > Status: historical and non-authoritative
 
+> **Encerramento (2026-12-01).** O status final de cada item aberto está na
+> seção [Encerramento](#encerramento--status-dos-itens-em-2026-12-01), ao fim do
+> documento. O corpo abaixo é preservado como registro histórico de
+> 2026-06-21 e não é editado.
 
 > Follow-up de [`docs/REVIEW.md`](REVIEW.md), após as correções executáveis (runner, fixtures, contrato, docs).
 > Status: **somente verificação** — nenhum arquivo do padrão foi alterado nesta revisão.
@@ -117,3 +121,69 @@ Aplicados e verificados por execução real (runner **PASS**, `tsc` EXIT 0, DDL 
 Atualização adicional — OpenAPI inicial implementado em `openapi.yaml`, com validador próprio `scripts/validate_openapi.py` e comando documentado no README.
 
 Permanecem como roadmap (não implementados): `PolicyDecisionResult`/`applied_rule_ids` como tipo do schema; RFC formal + estado "Aceito"; expansão de `x-pii` a todos os campos listados em §7.1; e ampliar a API de referência além da superfície mínima.
+
+## Encerramento — status dos itens em 2026-12-01
+
+Este addendum foi verificado contra a revisão `5411f62`, lendo diretamente
+schema, DDL, runner e `src/`. Ele não altera o caráter histórico do documento.
+Os itens **ABERTO** e **PARCIAL** seguem rastreados em
+`docs/PIBRAS-STANDARD-v0.2.md` §20 e §14.2.1. A fonte normativa vigente é
+`docs/PIBRAS-STANDARD-v0.2.md` (ver `docs/VERSIONING.md`).
+
+Legenda:
+
+- **RESOLVIDO:** corrigido, com evidência.
+- **ENCERRADO S/ MUDANÇA:** o achado não procede.
+- **PARCIAL:** parte do escopo foi corrigida.
+- **ABERTO:** sem correção.
+
+### Buracos de cobertura do runner
+
+| Item | Status | Evidência |
+|---|---|---|
+| Sem `FormatChecker` | RESOLVIDO | `scripts/validate_conformance.py:445` |
+| `projection_expectation` decorativa | RESOLVIDO | `scripts/validate_conformance.py:242` e seguintes (atualização de 2026-06-21) |
+| XML não-defensivo | RESOLVIDO | `except ET.ParseError` em `scripts/validate_conformance.py:275`; o vazamento numérico sob `on_request` é barrado (`:245`) |
+| Fixture `invalid` sem `schema_ref` | RESOLVIDO | Todo caso com `schema` em `applies_to` precisa declarar `schema_ref` (`scripts/validate_conformance.py:419-420`) |
+| Ramo `default_decision` sem cobertura | RESOLVIDO | `tests/golden/exposure-policy.default-deny.json` (atualização de 2026-06-21) |
+
+### Pendências de contrato
+
+| Item | Status | Evidência |
+|---|---|---|
+| `AuditEvent.id` `integer` vs `BIGINT` | ABERTO | `schema/mbras.schema.json:774` (`integer`); `db/schema.sql:1108` (`BIGINT`) |
+| `ExposureRule.id` opcional vs PK NOT NULL | ABERTO | `schema/mbras.schema.json:619` (`required` só tem `exposure_level`) |
+| `format: "uri"` em `["string","null"]` | ENCERRADO S/ MUDANÇA | No JSON Schema 2020-12, `format` só se aplica a instâncias string; `null` passa por definição. Não há perda de validação |
+| Defaults só em DDL/Zod | PARCIAL | `geography_type` e outros 9 campos passaram a required sem default (`3d8d01a`); `dedupe_review_state` tem default `'unreviewed'` no DDL (`db/schema.sql:246`) sem anotação no schema (`:337`) |
+| `Property.building_id` × `Unit.building_id` | PARCIAL | Invariante `PIBRAS-INV-002` em `scripts/check_domain_invariants.py:76`, aplicado só às fixtures; não há constraint no DDL |
+| `Geography` órfã | PARCIAL | `owner`/`party` → `geography` (`db/schema.sql:320`, `:480`); `building`/`unit` → `neighborhood` (`:195`, `:252`) |
+| `AuditEvent.change_type` `TEXT` no DDL | RESOLVIDO | Enum `audit_change_type NOT NULL` (`db/schema.sql:23`, `:1114`; `d36f7e2`); migração B1 |
+| WGS84 sem `CHECK` em `building`/`unit` | PARCIAL | `owner`/`party` com `CHECK` (`db/schema.sql:326`, `:486`); `building`/`unit` sem (`:201`, `:258`) |
+| `Document.owner_id` → `owner` | ABERTO | `db/schema.sql:685`; `schema/mbras.schema.json:603` |
+| `Owner` × `Party` sem descontinuação | ABERTO | Compatibilidade mantida (`docs/VERSIONING.md`); sem data definida |
+
+### Revisão do draft v0.2
+
+| Item | Status | Evidência |
+|---|---|---|
+| Banner e §5.0 no tempo errado | RESOLVIDO | `docs/PIBRAS-STANDARD-v0.2.md` cabeçalho e §5.0 (revisão de 2026-12-01) |
+| §20 defasada (árvore e caminhos) | RESOLVIDO | `docs/PIBRAS-STANDARD-v0.2.md` §20 (revisão de 2026-12-01) |
+| `PolicyDecisionResult`/`applied_rule_ids` | ABERTO | Nenhuma ocorrência em `schema/`, `types/`, `db/` ou `openapi.yaml` |
+| `audit_sensitive_reads` sem mecanismo | ABERTO | O campo existe e é exercido em fixtures/testes; não há mecanismo em `src/policy/evaluator.ts` |
+| Survivorship só em prosa | RESOLVIDO | `tests/golden/pending-change.owner-pii-protected.json`, `unit.dedupe-review-band.json`; `src/survivorship/` |
+| `ExposurePolicyRule` sem `priority` | RESOLVIDO | `schema/mbras.schema.json:643` |
+| `$id` não neutro | RESOLVIDO | `schema/mbras.schema.json:3` (`https://pibras.ibvi.ai/...`) |
+| `version` do schema ainda `0.1.0` | ABERTO | `schema/mbras.schema.json:6` |
+| Expansão de `x-pii` | PARCIAL | 4 campos com `x-pii: true` para os 13 itens de v0.2 §7.1 |
+| `external_ids` `{source, external_id}` no doc fundador sem marca de superado | ABERTO | `docs/PIBRAS-STANDARD-v0.1.md:332` |
+| `_brl` do fundador sem aviso no próprio texto | ABERTO | `docs/PIBRAS-STANDARD-v0.1.md:274`, `:352` |
+| Estado "Aceito" sem transição no `RFC_PROCESS.md` | RESOLVIDO | `RFC_PROCESS.md` §Critérios de aceitação |
+| "RFC aprovada" sem hyperlink | RESOLVIDO | `docs/VERSIONING.md` (link para PIBRAS-RFC-001) |
+
+### Bloqueadores de promoção a v0.2 estável
+
+| Bloqueador | Status | Evidência |
+|---|---|---|
+| 1. Rito formal ausente | RESOLVIDO | PIBRAS-RFC-001 aceita em 2026-08-21 (PR #9, `dfe3337`); `governance/release-policy.yaml` |
+| 2. Draft precisava ser atualizado | RESOLVIDO | Revisões de 2026-08-21 e 2026-12-01 de `docs/PIBRAS-STANDARD-v0.2.md` |
+| 3. Promessas normativas sem artefato | PARCIAL | Ver `PolicyDecisionResult`, `audit_sensitive_reads` e `x-pii` acima |

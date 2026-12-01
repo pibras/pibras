@@ -13,8 +13,22 @@ import {
   buildUnitDedupeKey,
   buildNormalizedAddressKey,
   buildAreaSignature,
+  formatAddressLine,
+  normalizePostalCode,
+  normalizeUF,
+  normalizeUnitToken,
+  toHttpUrl,
+  toOptionalText,
 } from "../../dedupe/normalizer.ts";
-import { parseBRLToCentavos, parseAreaM2, parseInteger } from "./generic-csv-mapper.ts";
+import {
+  parseBRLToCentavos,
+  parseAreaM2,
+  parseInteger,
+  parseNonNegativeInteger,
+  classifyPropertyType,
+  classifyTransactionType,
+  classifyPropertyStatus,
+} from "./generic-csv-mapper.ts";
 import { RawReceiver } from "../raw-receiver.ts";
 
 export interface KenloRawPayload {
@@ -68,72 +82,67 @@ export interface KenloMappedResult {
   raw_receipt: ReturnType<typeof RawReceiver.receive>;
 }
 
+/** Tipo do imóvel Kenlo (acentos removidos antes da comparação). */
 export function mapKenloPropertyType(tipo?: string | null | undefined): PropertyType {
-  if (!tipo) return "apartment";
-  const clean = tipo.toLowerCase().trim();
-  if (clean.includes("cobertura")) return "penthouse";
-  if (clean.includes("casa em condominio") || clean.includes("casa de condominio")) return "house_condo";
-  if (clean.includes("casa")) return "house";
-  if (clean.includes("studio")) return "studio";
-  if (clean.includes("loft")) return "loft";
-  if (clean.includes("flat")) return "flat";
-  if (clean.includes("terreno") || clean.includes("lote")) return "land";
-  if (clean.includes("fazenda") || clean.includes("sitio") || clean.includes("chacara")) return "farm";
-  if (clean.includes("sala") || clean.includes("conjunto")) return "commercial_room";
-  if (clean.includes("predio") || clean.includes("edificio")) return "whole_building";
-  if (clean.includes("galpao") || clean.includes("deposito")) return "warehouse";
-  return "apartment";
+  return classifyPropertyType(tipo).value;
 }
 
+/** Finalidade Kenlo; "temporada" é verificada antes de "aluguel". */
 export function mapKenloTransactionType(finalidade?: string | null | undefined): TransactionType {
-  if (!finalidade) return "sale";
-  const clean = finalidade.toLowerCase().trim();
-  if (clean.includes("loca") && clean.includes("venda")) return "sale_rent";
-  if (clean.includes("loca") || clean.includes("aluguel")) return "rent";
-  if (clean.includes("temporada")) return "season_rent";
-  return "sale";
+  return classifyTransactionType(finalidade).value;
 }
 
+/** Status Kenlo; desconhecido vira "draft" para nunca publicar por engano. */
 export function mapKenloStatus(status?: string | null | undefined): PropertyStatus {
-  if (!status) return "available";
-  const clean = status.toLowerCase().trim();
-  if (clean.includes("inativo") || clean.includes("desativado")) return "suspended";
-  if (clean.includes("vendido")) return "sold";
-  if (clean.includes("alugado") || clean.includes("locado")) return "rented";
-  if (clean.includes("reservado")) return "reserved";
-  if (clean.includes("proposta")) return "under_offer";
-  if (clean.includes("rascunho")) return "draft";
-  return "available";
+  return classifyPropertyStatus(status).value;
+}
+
+function asRecord(val: unknown): Record<string, unknown> {
+  return val !== null && typeof val === "object" && !Array.isArray(val) ? (val as Record<string, unknown>) : {};
+}
+
+function parseCoordinate(val: unknown, limit: number): number | null {
+  if (val == null || val === "") return null;
+  const num = typeof val === "number" ? val : Number(toOptionalText(val) ?? NaN);
+  return Number.isFinite(num) && num !== 0 && Math.abs(num) <= limit ? num : null;
+}
+
+function toFeatureList(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  return val.map((item) => toOptionalText(item)).filter((item): item is string => item !== null);
 }
 
 export class KenloMapper {
   /**
    * Mapeia payload bruto vindo da Kenlo (Webhook ou API) para as entidades canônicas PIBRAS.
+   * Campos são lidos com coerção segura: tipos inesperados viram null em vez
+   * de lançar TypeError e derrubar o lote.
    */
   public static map(raw: KenloRawPayload, options?: { batch_id?: string; tenant_id?: string }): KenloMappedResult {
-    const rawCode = raw.codigo != null ? String(raw.codigo).trim() : null;
+    const payload = asRecord(raw);
+    const rawCode = toOptionalText(payload["codigo"]);
     const receipt = RawReceiver.receive({
       source_system: "kenlo",
       source_record_id: rawCode ?? undefined,
-      payload: raw as Record<string, unknown>,
+      payload,
       sync_batch_id: options?.batch_id,
     });
 
     const now = new Date().toISOString();
     const unitId = randomUUID();
     const propertyId = randomUUID();
+    const warnings: string[] = [];
 
-    const end = raw.endereco || {};
-    const street = end.logradouro ?? null;
-    const number = end.numero != null ? String(end.numero) : null;
-    const complement = end.complemento ?? null;
-    const neighborhood = end.bairro ?? null;
-    const city = end.cidade ?? "São Paulo";
-    const state = (end.estado ?? "SP").toUpperCase().slice(0, 2);
-    const cep = end.cep ? String(end.cep).replace(/\D/g, "") : null;
-
-    const lat = end.latitude != null ? Number(end.latitude) : null;
-    const lng = end.longitude != null ? Number(end.longitude) : null;
+    const end = asRecord(payload["endereco"]);
+    const street = toOptionalText(end["logradouro"]);
+    const number = toOptionalText(end["numero"]);
+    const complement = toOptionalText(end["complemento"]);
+    const neighborhood = toOptionalText(end["bairro"]);
+    const city = toOptionalText(end["cidade"]);
+    const rawState = end["estado"] ?? end["uf"];
+    const state = normalizeUF(rawState);
+    if (rawState != null && state === null) warnings.push("state_unrecognized");
+    const cep = normalizePostalCode(end["cep"]) || null;
 
     const address: Address = {
       street,
@@ -145,38 +154,42 @@ export class KenloMapper {
       state,
       postal_code: cep,
       country: "BR",
-      latitude: lat && !isNaN(lat) ? lat : null,
-      longitude: lng && !isNaN(lng) ? lng : null,
-      formatted: `${street || ""}, ${number || "s/n"} - ${neighborhood || ""}, ${city}/${state}`.trim(),
+      latitude: parseCoordinate(end["latitude"], 90),
+      longitude: parseCoordinate(end["longitude"], 180),
+      formatted: formatAddressLine({ street, number, neighborhood, city, state }),
     };
 
-    const usableArea = parseAreaM2(raw.areaUtil);
-    const totalArea = parseAreaM2(raw.areaTotal);
-    const lotArea = parseAreaM2(raw.areaTerreno);
-    const bedrooms = parseInteger(raw.quartos);
-    const suites = parseInteger(raw.suites);
-    const bathrooms = parseInteger(raw.banheiros);
-    const parking = parseInteger(raw.vagas);
+    const usableArea = parseAreaM2(payload["areaUtil"]);
+    const totalArea = parseAreaM2(payload["areaTotal"]);
+    const lotArea = parseAreaM2(payload["areaTerreno"]);
+    const bedrooms = parseNonNegativeInteger(payload["quartos"]);
+    const suites = parseNonNegativeInteger(payload["suites"]);
+    const bathrooms = parseNonNegativeInteger(payload["banheiros"]);
+    const parking = parseNonNegativeInteger(payload["vagas"]);
 
-    const askingPrice = parseBRLToCentavos(raw.precoVenda);
-    const rentPrice = parseBRLToCentavos(raw.precoLocacao);
-    const condoFee = parseBRLToCentavos(raw.valorCondominio);
-    const iptuAnnual = parseBRLToCentavos(raw.valorIptu);
+    const askingPrice = parseBRLToCentavos(payload["precoVenda"]);
+    const rentPrice = parseBRLToCentavos(payload["precoLocacao"]);
+    const condoFee = parseBRLToCentavos(payload["valorCondominio"]);
+    const iptuAnnual = parseBRLToCentavos(payload["valorIptu"]);
+    if (payload["precoVenda"] != null && askingPrice === undefined) warnings.push("asking_price_unparseable");
 
-    const propType = mapKenloPropertyType(raw.tipo);
-    const transType = mapKenloTransactionType(raw.finalidade);
-    const propStatus = mapKenloStatus(raw.status);
+    const propType = classifyPropertyType(payload["tipo"]);
+    if (!propType.recognized) warnings.push("property_type_unrecognized");
+    const transType = classifyTransactionType(payload["finalidade"]);
+    const statusMatch = classifyPropertyStatus(payload["status"]);
+    if (payload["status"] != null && !statusMatch.recognized) warnings.push("status_unrecognized");
 
-    const tower = raw.torre ?? null;
-    const unitNum = raw.unidade != null ? String(raw.unidade) : null;
-    const floor = parseInteger(raw.andar);
-    const matricula = raw.matricula ?? null;
+    const tower = toOptionalText(payload["torre"]);
+    const unitNum = normalizeUnitToken(payload["unidade"])?.toUpperCase() ?? null;
+    const floor = parseInteger(payload["andar"]);
+    const matricula = toOptionalText(payload["matricula"]);
 
     const dedupeKey = buildUnitDedupeKey({
       matricula,
+      registry_office: payload["cartorio"] ?? payload["registroImoveis"],
       address,
       tower,
-      floor,
+      floor: floor ?? null,
       unit_number: unitNum,
     });
     const addrKey = buildNormalizedAddressKey(address);
@@ -195,6 +208,7 @@ export class KenloMapper {
       version: 1,
       record_state: "draft",
       completeness_score: usableArea && askingPrice && neighborhood ? 90 : 60,
+      ...(warnings.length > 0 ? { data_quality: { missing_fields: [], warnings } } : {}),
     };
 
     const unit: Unit = {
@@ -207,7 +221,7 @@ export class KenloMapper {
       duplicate_of_unit_id: null,
       dedupe_confidence: null,
       dedupe_review_state: "unreviewed",
-      property_type: propType,
+      property_type: propType.value,
       address,
       unit_number: unitNum,
       tower,
@@ -219,7 +233,7 @@ export class KenloMapper {
       suites: suites ?? null,
       bathrooms: bathrooms ?? null,
       parking_spaces: parking ?? null,
-      features: raw.caracteristicas ?? [],
+      features: toFeatureList(payload["caracteristicas"]),
       condo_fee: condoFee,
       iptu_annual: iptuAnnual,
       provenance: receipt.provenance,
@@ -230,24 +244,27 @@ export class KenloMapper {
       ? [{ namespace: "kenlo", key: "codigo", value: rawCode }]
       : [];
 
+    const rawType = toOptionalText(payload["tipo"]);
     const property: Property = {
       id: propertyId,
       code: rawCode,
       external_ids: externalIds,
       unit_id: unitId,
       building_id: null,
-      transaction_type: transType,
-      property_status: propStatus,
+      transaction_type: transType.value,
+      property_status: statusMatch.value,
       availability: "available",
       asking_price: askingPrice,
       rent_price: rentPrice,
       min_accepted_price: undefined,
-      exclusive: Boolean(raw.exclusivo),
+      exclusive: payload["exclusivo"] === true,
       exclusivity_until: null,
-      headline: raw.titulo ?? `${raw.tipo || "Imóvel"} em ${neighborhood || city}`,
-      summary: raw.descricao ?? null,
+      headline: toOptionalText(payload["titulo"]) ?? `${rawType || "Imóvel"} em ${neighborhood || city || "local não informado"}`,
+      summary: toOptionalText(payload["descricao"]),
       primary_broker_id: null,
-      published: propStatus === "available",
+      // Só publica quando o status foi informado e reconhecido como disponível;
+      // ausência de status não autoriza publicação.
+      published: statusMatch.recognized && statusMatch.value === "available",
       last_price_change_at: null,
       owners: [],
       brokers: [],
@@ -255,32 +272,7 @@ export class KenloMapper {
       audit,
     };
 
-    // Mapear fotos para MediaAsset
-    const mediaAssets: MediaAsset[] = (raw.fotos || [])
-      .filter((f) => f.url && f.url.startsWith("http"))
-      .map((f, idx) => ({
-        id: randomUUID(),
-        scope: "property",
-        property_id: propertyId,
-        unit_id: unitId,
-        building_id: null,
-        media_type: "photo",
-        media_role: f.principal || idx === 0 ? "cover" : "gallery",
-        url: f.url as string,
-        storage_key: null,
-        width: null,
-        height: null,
-        duration_s: null,
-        order_index: f.ordem ?? idx,
-        caption: f.descricao ?? null,
-        media_rights: "licensed",
-        visibility: "public",
-        is_cover: Boolean(f.principal || idx === 0),
-        checksum: null,
-        ai_tags: [],
-        provenance: receipt.provenance,
-        audit,
-      }));
+    const mediaAssets = KenloMapper.mapPhotos(payload["fotos"], { propertyId, unitId, receipt, audit });
 
     return {
       unit,
@@ -288,5 +280,52 @@ export class KenloMapper {
       media_assets: mediaAssets,
       raw_receipt: receipt,
     };
+  }
+
+  /**
+   * Converte fotos Kenlo em MediaAsset. Apenas URLs http(s) válidas são
+   * aceitas e existe no máximo uma capa (a primeira marcada como principal,
+   * ou a primeira foto). `media_rights` fica indefinido: o feed não comprova
+   * licença das imagens de terceiros.
+   */
+  private static mapPhotos(
+    rawPhotos: unknown,
+    ctx: { propertyId: string; unitId: string; receipt: ReturnType<typeof RawReceiver.receive>; audit: AuditStamp },
+  ): MediaAsset[] {
+    if (!Array.isArray(rawPhotos)) return [];
+    const photos = rawPhotos
+      .map((item) => asRecord(item))
+      .map((photo) => ({ photo, url: toHttpUrl(photo["url"]) }))
+      .filter((entry): entry is { photo: Record<string, unknown>; url: string } => entry.url !== null);
+
+    const principalIndex = photos.findIndex((entry) => entry.photo["principal"] === true);
+    const coverIndex = principalIndex >= 0 ? principalIndex : 0;
+
+    return photos.map(({ photo, url }, idx) => {
+      const order = photo["ordem"];
+      const isCover = idx === coverIndex;
+      return {
+        id: randomUUID(),
+        scope: "property",
+        property_id: ctx.propertyId,
+        unit_id: ctx.unitId,
+        building_id: null,
+        media_type: "photo",
+        media_role: isCover ? "cover" : "gallery",
+        url,
+        storage_key: null,
+        width: null,
+        height: null,
+        duration_s: null,
+        order_index: typeof order === "number" && Number.isSafeInteger(order) ? order : idx,
+        caption: toOptionalText(photo["descricao"]),
+        visibility: "public",
+        is_cover: isCover,
+        checksum: null,
+        ai_tags: [],
+        provenance: ctx.receipt.provenance,
+        audit: ctx.audit,
+      } satisfies MediaAsset;
+    });
   }
 }

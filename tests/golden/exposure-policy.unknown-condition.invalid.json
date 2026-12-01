@@ -1,0 +1,39 @@
+{
+  "id": "exposure-policy-unknown-condition-fails-closed",
+  "schema_ref": "#/$defs/ExposurePolicy",
+  "expected_result": "invalid",
+  "expected_error": "unsupported condition 'business_hours_only'",
+  "reason": "The schema accepts an open conditions object. A deny rule guarded by a condition the evaluator does not understand would otherwise be inert, and with default_decision=allow the PII field would leak (fail-open). Unknown conditions must fail closed.",
+  "payload": {
+    "id": "a1b2c3d4-0004-4a5b-8c6d-000000000004",
+    "tenant_id": "33333333-3333-4333-8333-333333333333",
+    "resource_type": "property",
+    "resource_id": "9b2e7c84-1d3a-4f6b-8a21-7c0f5e9d4a11",
+    "exposure_level": "restricted",
+    "rules": [
+      {
+        "effect": "deny",
+        "actions": ["read", "export"],
+        "fields": ["owner.tax_id"],
+        "roles": ["*"],
+        "conditions": {
+          "business_hours_only": true
+        },
+        "reason_code": "owner_pii_denied"
+      }
+    ],
+    "default_decision": "allow",
+    "audit_sensitive_reads": true,
+    "created_at": "2026-06-19T12:00:00Z",
+    "updated_at": "2026-06-19T12:00:00Z"
+  },
+  "expected_decisions": [
+    {
+      "subject_role": "portal",
+      "action": "export",
+      "field": "owner.tax_id",
+      "decision": "deny",
+      "reason_code": "owner_pii_denied"
+    }
+  ]
+}

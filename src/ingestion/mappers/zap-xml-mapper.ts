@@ -4,30 +4,47 @@ import type {
   Property,
   Address,
   MediaAsset,
-  PropertyType,
-  TransactionType,
+  Money,
   AuditStamp,
 } from "../../../types/mbras.ts";
 import {
   buildUnitDedupeKey,
   buildNormalizedAddressKey,
   buildAreaSignature,
+  formatAddressLine,
+  normalizePostalCode,
+  normalizeUF,
+  normalizeUnitToken,
+  toHttpUrl,
+  toText,
 } from "../../dedupe/normalizer.ts";
-import { parseBRLToCentavos, parseAreaM2, parseInteger } from "./generic-csv-mapper.ts";
+import {
+  parseBRLToCentavos,
+  parseAreaM2,
+  parseInteger,
+  parseNonNegativeInteger,
+  classifyPropertyType,
+  classifyTransactionType,
+  classifyPropertyStatus,
+} from "./generic-csv-mapper.ts";
 import { RawReceiver } from "../raw-receiver.ts";
 
 export interface XMLItemParsed {
   code?: string | undefined;
   propertyType?: string | undefined;
   transactionType?: string | undefined;
+  status?: string | undefined;
   title?: string | undefined;
   description?: string | undefined;
   priceSale?: string | undefined;
   priceRent?: string | undefined;
+  /** Moeda declarada em atributo (currency/moeda) do preço, quando houver. */
+  priceCurrency?: string | undefined;
   condoFee?: string | undefined;
   iptuAnnual?: string | undefined;
   usableArea?: string | undefined;
   totalArea?: string | undefined;
+  lotArea?: string | undefined;
   bedrooms?: string | undefined;
   suites?: string | undefined;
   bathrooms?: string | undefined;
@@ -35,6 +52,9 @@ export interface XMLItemParsed {
   street?: string | undefined;
   number?: string | undefined;
   complement?: string | undefined;
+  unitNumber?: string | undefined;
+  tower?: string | undefined;
+  floor?: string | undefined;
   neighborhood?: string | undefined;
   city?: string | undefined;
   state?: string | undefined;
@@ -52,23 +72,281 @@ export interface ZapXMLMappedBundle {
   raw_receipt: ReturnType<typeof RawReceiver.receive>;
 }
 
-/**
- * Utilitário leve e resiliente para extrair tags XML sem necessidade de parser externo.
- */
-export function extractTagContent(xmlChunk: string, tagName: string): string | undefined {
-  const regex = new RegExp(`<${tagName}(?:\\s+[^>]*)?>([\\s\\S]*?)<\\/${tagName}>`, "i");
-  const match = xmlChunk.match(regex);
-  return match && match[1] ? match[1].trim() : undefined;
+/* ------------------------------------------------------------------ *
+ * Scanner XML linear.
+ *
+ * Substitui as regex `<tag(?:\s+[^>]*)?>([\s\S]*?)</tag>`, que tinham custo
+ * polinomial em tags abertas sem fechamento. Cada índice da entrada é visitado
+ * um número constante de vezes; falhas que exigiriam reescanear (tag sem ">"
+ * ou aspas não fechadas) encerram a leitura em vez de recomeçar adiante.
+ * Entidades declaradas em DOCTYPE nunca são expandidas.
+ * ------------------------------------------------------------------ */
+
+/** Limite de tamanho de um feed/item XML (5 MiB). */
+export const MAX_XML_INPUT_BYTES = 5 * 1024 * 1024;
+const MAX_XML_DEPTH = 64;
+const MAX_XML_ELEMENTS = 200_000;
+
+export class XmlInputError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = "XmlInputError";
+  }
 }
 
-export function extractAllTagContents(xmlChunk: string, tagName: string): string[] {
-  const regex = new RegExp(`<${tagName}(?:\\s+[^>]*)?>([\\s\\S]*?)<\\/${tagName}>`, "gi");
-  const results: string[] = [];
-  let match;
-  while ((match = regex.exec(xmlChunk)) !== null) {
-    if (match[1]) results.push(match[1].trim());
+export interface XmlElementNode {
+  /** Nome em minúsculas, para comparação case-insensitive. */
+  key: string;
+  /** Atributos com nome em minúsculas e valor já decodificado. */
+  attributes: Record<string, string>;
+  children: XmlElementNode[];
+  /** Texto direto (decodificado, incluindo CDATA). */
+  text: string;
+  innerStart: number;
+  innerEnd: number;
+}
+
+const XML_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'" };
+
+/** Decodifica as 5 entidades XML e referências numéricas válidas. */
+export function decodeXmlEntities(text: string): string {
+  if (!text.includes("&")) return text;
+  return text.replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|amp|lt|gt|quot|apos);/gi, (match, body: string) => {
+    const lower = body.toLowerCase();
+    if (lower.startsWith("#")) {
+      const code = lower.startsWith("#x") ? parseInt(lower.slice(2), 16) : parseInt(lower.slice(1), 10);
+      const valid = code === 0x9 || code === 0xa || code === 0xd || (code >= 0x20 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff));
+      return valid ? String.fromCodePoint(code) : match;
+    }
+    return XML_ENTITIES[lower] ?? match;
+  });
+}
+
+function assertXmlSize(xml: string): void {
+  if (xml.length > MAX_XML_INPUT_BYTES || Buffer.byteLength(xml, "utf8") > MAX_XML_INPUT_BYTES) {
+    throw new XmlInputError(`XML input exceeds the ${MAX_XML_INPUT_BYTES} byte limit`);
   }
-  return results;
+}
+
+function isNameStart(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z_]/.test(ch);
+}
+
+function isNameChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[\w.:-]/.test(ch);
+}
+
+function parseAttributes(source: string): Record<string, string> {
+  const attributes: Record<string, string> = {};
+  let i = 0;
+  while (i < source.length) {
+    while (i < source.length && /\s/.test(source[i] ?? "")) i++;
+    const nameStart = i;
+    while (i < source.length && isNameChar(source[i])) i++;
+    if (i === nameStart) { i++; continue; }
+    const name = source.slice(nameStart, i).toLowerCase();
+    while (i < source.length && /\s/.test(source[i] ?? "")) i++;
+    if (source[i] !== "=") { attributes[name] = ""; continue; }
+    i++;
+    while (i < source.length && /\s/.test(source[i] ?? "")) i++;
+    const quote = source[i];
+    if (quote === "\"" || quote === "'") {
+      const close = source.indexOf(quote, i + 1);
+      const end = close === -1 ? source.length : close;
+      attributes[name] = decodeXmlEntities(source.slice(i + 1, end));
+      i = end + 1;
+    } else {
+      const valueStart = i;
+      while (i < source.length && !/\s/.test(source[i] ?? "")) i++;
+      attributes[name] = decodeXmlEntities(source.slice(valueStart, i));
+    }
+  }
+  return attributes;
+}
+
+type OpenTagScan =
+  | { kind: "tag"; key: string; attributes: Record<string, string>; end: number; selfClosing: boolean }
+  | { kind: "not_a_tag" }
+  | { kind: "unterminated" };
+
+function scanOpenTag(xml: string, start: number): OpenTagScan {
+  if (!isNameStart(xml[start + 1])) return { kind: "not_a_tag" };
+  let i = start + 1;
+  while (i < xml.length && isNameChar(xml[i])) i++;
+  const key = xml.slice(start + 1, i).toLowerCase();
+  const attrStart = i;
+  let quote: string | null = null;
+  for (; i < xml.length; i++) {
+    const ch = xml[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === "\"" || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      const selfClosing = xml[i - 1] === "/";
+      const attrSource = xml.slice(attrStart, selfClosing ? i - 1 : i);
+      return { kind: "tag", key, attributes: parseAttributes(attrSource), end: i, selfClosing };
+    }
+  }
+  return { kind: "unterminated" };
+}
+
+function newNode(key: string, attributes: Record<string, string>, innerStart: number): XmlElementNode {
+  return { key, attributes, children: [], text: "", innerStart, innerEnd: innerStart };
+}
+
+/**
+ * Converte XML em árvore leve de elementos. Tolerante a tags não fechadas
+ * (fechadas no fim) e a fechamentos órfãos (ignorados).
+ */
+export function parseXmlDocument(xml: string): XmlElementNode {
+  const source = toText(xml);
+  assertXmlSize(source);
+  const length = source.length;
+  const root = newNode("#root", {}, 0);
+  const stack: XmlElementNode[] = [root];
+  let elementCount = 0;
+  let i = 0;
+
+  const current = (): XmlElementNode => stack[stack.length - 1] ?? root;
+
+  while (i < length) {
+    const lt = source.indexOf("<", i);
+    const textEnd = lt === -1 ? length : lt;
+    if (textEnd > i) current().text += decodeXmlEntities(source.slice(i, textEnd));
+    if (lt === -1) break;
+    i = lt;
+
+    if (source.startsWith("<![CDATA[", i)) {
+      const end = source.indexOf("]]>", i + 9);
+      current().text += source.slice(i + 9, end === -1 ? length : end);
+      i = end === -1 ? length : end + 3;
+      continue;
+    }
+    if (source.startsWith("<!--", i)) {
+      const end = source.indexOf("-->", i + 4);
+      i = end === -1 ? length : end + 3;
+      continue;
+    }
+    if (source.startsWith("<?", i)) {
+      const end = source.indexOf("?>", i + 2);
+      i = end === -1 ? length : end + 2;
+      continue;
+    }
+    if (source.startsWith("<!", i)) {
+      const end = source.indexOf(">", i + 2);
+      i = end === -1 ? length : end + 1;
+      continue;
+    }
+    if (source.startsWith("</", i)) {
+      const end = source.indexOf(">", i + 2);
+      if (end === -1) break;
+      closeElement(stack, source.slice(i + 2, end).trim().toLowerCase(), i);
+      i = end + 1;
+      continue;
+    }
+
+    const scan = scanOpenTag(source, i);
+    if (scan.kind === "unterminated") break;
+    if (scan.kind === "not_a_tag") {
+      current().text += "<";
+      i += 1;
+      continue;
+    }
+    elementCount++;
+    if (elementCount > MAX_XML_ELEMENTS) throw new XmlInputError(`XML exceeds ${MAX_XML_ELEMENTS} elements`);
+    const node = newNode(scan.key, scan.attributes, scan.end + 1);
+    current().children.push(node);
+    if (!scan.selfClosing) {
+      stack.push(node);
+      if (stack.length - 1 > MAX_XML_DEPTH) throw new XmlInputError(`XML nesting exceeds depth ${MAX_XML_DEPTH}`);
+    }
+    i = scan.end + 1;
+  }
+
+  for (let depth = stack.length - 1; depth >= 1; depth--) {
+    const open = stack[depth];
+    if (open) open.innerEnd = length;
+  }
+  root.innerEnd = length;
+  return root;
+}
+
+function closeElement(stack: XmlElementNode[], key: string, position: number): void {
+  for (let depth = stack.length - 1; depth >= 1; depth--) {
+    if (stack[depth]?.key !== key) continue;
+    for (let inner = stack.length - 1; inner >= depth; inner--) {
+      const node = stack[inner];
+      if (node) node.innerEnd = position;
+    }
+    stack.length = depth;
+    return;
+  }
+}
+
+/** Busca em profundidade (ordem do documento) do primeiro elemento com o nome. */
+export function findFirstElement(node: XmlElementNode, tagName: string): XmlElementNode | undefined {
+  const key = tagName.toLowerCase();
+  const pending: XmlElementNode[] = [...node.children].reverse();
+  while (pending.length > 0) {
+    const next = pending.pop();
+    if (!next) break;
+    if (next.key === key) return next;
+    for (let idx = next.children.length - 1; idx >= 0; idx--) {
+      const child = next.children[idx];
+      if (child) pending.push(child);
+    }
+  }
+  return undefined;
+}
+
+/** Elementos mais externos com o nome, em ordem do documento. */
+export function findOutermostElements(node: XmlElementNode, tagName: string): XmlElementNode[] {
+  const key = tagName.toLowerCase();
+  const found: XmlElementNode[] = [];
+  const pending: XmlElementNode[] = [...node.children].reverse();
+  while (pending.length > 0) {
+    const next = pending.pop();
+    if (!next) break;
+    if (next.key === key) {
+      found.push(next);
+      continue;
+    }
+    for (let idx = next.children.length - 1; idx >= 0; idx--) {
+      const child = next.children[idx];
+      if (child) pending.push(child);
+    }
+  }
+  return found;
+}
+
+function leafText(node: XmlElementNode | undefined): string | undefined {
+  if (!node || node.children.length > 0) return undefined;
+  const text = node.text.trim();
+  return text.length > 0 ? text : undefined;
+}
+
+function nodeContent(source: string, node: XmlElementNode): string | undefined {
+  const content = node.children.length === 0 ? node.text.trim() : source.slice(node.innerStart, node.innerEnd).trim();
+  return content.length > 0 ? content : undefined;
+}
+
+/**
+ * Conteúdo do primeiro elemento com o nome: texto decodificado (entidades e
+ * CDATA) para elementos folha; XML interno bruto para elementos com filhos.
+ */
+export function extractTagContent(xmlChunk: string, tagName: string): string | undefined {
+  const source = toText(xmlChunk);
+  const node = findFirstElement(parseXmlDocument(source), tagName);
+  return node ? nodeContent(source, node) : undefined;
+}
+
+/** Conteúdo de todos os elementos mais externos com o nome. */
+export function extractAllTagContents(xmlChunk: string, tagName: string): string[] {
+  const source = toText(xmlChunk);
+  return findOutermostElements(parseXmlDocument(source), tagName)
+    .map((node) => nodeContent(source, node))
+    .filter((content): content is string => content !== undefined);
 }
 
 /**
@@ -79,28 +357,124 @@ export function extractAllTagContents(xmlChunk: string, tagName: string): string
  * complemento não carrega um identificador reconhecível, para que a chave de
  * deduplicação não seja construída sobre um valor errado.
  */
-export function extractUnitNumber(complement?: string | null): string | null {
-  if (!complement) return null;
-  const match = complement.match(/\b(?:apto?|apartamento|unidade|cj|conjunto|sala|casa|lote)\.?\s*([0-9]+[a-z]?)\b/i);
+export function extractUnitNumber(complement?: unknown): string | null {
+  const text = toText(complement).trim();
+  if (!text) return null;
+  const match = text.match(/\b(?:apto?|apartamento|unidade|cj|conjunto|sala|casa|lote)\.?\s*([0-9]+[a-z]?)\b/i);
   if (match?.[1]) return match[1].toUpperCase();
-  const bare = complement.trim().match(/^([0-9]+[a-z]?)$/i);
+  const bare = text.match(/^([0-9]+[a-z]?)$/i);
   return bare?.[1] ? bare[1].toUpperCase() : null;
+}
+
+const MEDIA_CONTAINERS = ["Fotos", "Media", "Midias", "Imagens", "Photos", "Images"];
+const MEDIA_URL_ATTRIBUTES = ["url", "href", "src"];
+
+/**
+ * Coleta URLs de fotos apenas dentro de blocos de mídia. Itens marcados com
+ * medium/tipo diferente de imagem (vídeo, tour) são ignorados, e só URLs
+ * http(s) válidas são aceitas.
+ */
+function collectPhotoUrls(item: XmlElementNode): string[] {
+  const urls: string[] = [];
+  const pushCandidate = (candidate: string): void => {
+    for (const token of candidate.split(/\s+/)) {
+      const url = toHttpUrl(token);
+      if (url && !urls.includes(url)) urls.push(url);
+    }
+  };
+
+  for (const containerName of MEDIA_CONTAINERS) {
+    for (const container of findOutermostElements(item, containerName)) {
+      const pending: XmlElementNode[] = [container];
+      while (pending.length > 0) {
+        const node = pending.pop();
+        if (!node) break;
+        const medium = (node.attributes["medium"] ?? node.attributes["tipo"] ?? node.attributes["type"] ?? "").toLowerCase();
+        if (medium && !["image", "photo", "foto", "imagem"].includes(medium)) continue;
+        for (const attr of MEDIA_URL_ATTRIBUTES) {
+          const value = node.attributes[attr];
+          if (value) pushCandidate(value);
+        }
+        const text = leafText(node);
+        if (text) pushCandidate(text);
+        for (let idx = node.children.length - 1; idx >= 0; idx--) {
+          const child = node.children[idx];
+          if (child) pending.push(child);
+        }
+      }
+    }
+    if (urls.length > 0) break;
+  }
+  return urls;
+}
+
+function collectFeatures(item: XmlElementNode): string[] {
+  const container = findFirstElement(item, "Caracteristicas") ?? findFirstElement(item, "Features");
+  if (!container) return [];
+  const features: string[] = [];
+  const pending: XmlElementNode[] = [...container.children].reverse();
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (!node) break;
+    const text = leafText(node);
+    if (text && !features.includes(text)) features.push(text);
+    for (let idx = node.children.length - 1; idx >= 0; idx--) {
+      const child = node.children[idx];
+      if (child) pending.push(child);
+    }
+  }
+  return features;
+}
+
+function firstLeaf(item: XmlElementNode, ...tagNames: string[]): string | undefined {
+  for (const name of tagNames) {
+    const text = leafText(findFirstElement(item, name));
+    if (text !== undefined) return text;
+  }
+  return undefined;
+}
+
+function firstElement(item: XmlElementNode, ...tagNames: string[]): XmlElementNode | undefined {
+  for (const name of tagNames) {
+    const node = findFirstElement(item, name);
+    if (node && leafText(node) !== undefined) return node;
+  }
+  return undefined;
+}
+
+function parseCoordinate(val: string | undefined, limit: number): number | null {
+  if (!val) return null;
+  const num = Number(val.replace(",", "."));
+  return Number.isFinite(num) && num !== 0 && Math.abs(num) <= limit ? num : null;
+}
+
+function priceWithCurrency(raw: string | undefined, currency: string | undefined, warnings: string[]): Money | undefined {
+  const parsed = parseBRLToCentavos(raw);
+  if (!parsed) {
+    if (raw !== undefined) warnings.push("price_unparseable");
+    return undefined;
+  }
+  const declared = currency?.trim().toUpperCase();
+  if (!declared || declared === "BRL" || declared === "R$") return parsed;
+  if (declared === "USD" || declared === "EUR") return { amount: parsed.amount, currency: declared };
+  warnings.push(`price_currency_unsupported:${declared}`);
+  return undefined;
 }
 
 export class ZapXMLMapper {
   /**
    * Extrai blocos individuais de imóveis de um feed XML completo (ZAP, VivaReal, OLX ou PIBRAS).
+   * Lança XmlInputError quando o feed excede MAX_XML_INPUT_BYTES.
    */
   public static splitXmlItems(xmlContent: string): string[] {
-    const listingItems = extractAllTagContents(xmlContent, "Listing");
-    if (listingItems.length > 0) return listingItems;
-
-    const imovelItems = extractAllTagContents(xmlContent, "Imovel");
-    if (imovelItems.length > 0) return imovelItems;
-
-    const propertyItems = extractAllTagContents(xmlContent, "Property");
-    if (propertyItems.length > 0) return propertyItems;
-
+    const source = toText(xmlContent);
+    const root = parseXmlDocument(source);
+    for (const tag of ["Listing", "Imovel", "Property"]) {
+      const items = findOutermostElements(root, tag)
+        .map((node) => source.slice(node.innerStart, node.innerEnd).trim())
+        .filter((content) => content.length > 0);
+      if (items.length > 0) return items;
+    }
     return [];
   }
 
@@ -108,136 +482,68 @@ export class ZapXMLMapper {
    * Converte um fragmento XML de um imóvel em dados estruturados.
    */
   public static parseItem(itemXml: string): XMLItemParsed {
-    const code =
-      extractTagContent(itemXml, "ExternalId") ??
-      extractTagContent(itemXml, "CodigoImovel") ??
-      extractTagContent(itemXml, "ListingID") ??
-      extractTagContent(itemXml, "Code");
+    const item = parseXmlDocument(toText(itemXml));
 
-    const propertyType =
-      extractTagContent(itemXml, "TipoImovel") ??
-      extractTagContent(itemXml, "PropertyType") ??
-      extractTagContent(itemXml, "Tipo");
-
-    const transactionType =
-      extractTagContent(itemXml, "TransactionType") ??
-      extractTagContent(itemXml, "Finalidade") ??
-      extractTagContent(itemXml, "TipoNegocio");
-
-    const title = extractTagContent(itemXml, "Title") ?? extractTagContent(itemXml, "Titulo");
-    const description = extractTagContent(itemXml, "Description") ?? extractTagContent(itemXml, "Descricao");
-
-    const priceSale =
-      extractTagContent(itemXml, "PrecoVenda") ??
-      extractTagContent(itemXml, "ValorVenda") ??
-      extractTagContent(itemXml, "Price") ??
-      extractTagContent(itemXml, "ListPrice");
-
-    const priceRent =
-      extractTagContent(itemXml, "PrecoLocacao") ??
-      extractTagContent(itemXml, "ValorLocacao") ??
-      extractTagContent(itemXml, "RentPrice");
-
-    const condoFee =
-      extractTagContent(itemXml, "ValorCondominio") ??
-      extractTagContent(itemXml, "CondoFee") ??
-      extractTagContent(itemXml, "TaxaCondominio");
-
-    const iptuAnnual =
-      extractTagContent(itemXml, "ValorIPTU") ??
-      extractTagContent(itemXml, "IPTU") ??
-      extractTagContent(itemXml, "PropertyTax");
-
-    const usableArea =
-      extractTagContent(itemXml, "AreaUtil") ??
-      extractTagContent(itemXml, "AreaPrivativa") ??
-      extractTagContent(itemXml, "LivingArea");
-
-    const totalArea = extractTagContent(itemXml, "AreaTotal") ?? extractTagContent(itemXml, "TotalArea");
-
-    const bedrooms =
-      extractTagContent(itemXml, "QtdDormitorios") ??
-      extractTagContent(itemXml, "Bedrooms") ??
-      extractTagContent(itemXml, "Quartos");
-
-    const suites = extractTagContent(itemXml, "QtdSuites") ?? extractTagContent(itemXml, "Suites");
-    const bathrooms = extractTagContent(itemXml, "QtdBanheiros") ?? extractTagContent(itemXml, "Bathrooms");
-    const parkingSpaces =
-      extractTagContent(itemXml, "QtdVagas") ??
-      extractTagContent(itemXml, "Garage") ??
-      extractTagContent(itemXml, "Vagas");
-
-    const street =
-      extractTagContent(itemXml, "Logradouro") ??
-      extractTagContent(itemXml, "Street") ??
-      extractTagContent(itemXml, "Endereco");
-
-    const number = extractTagContent(itemXml, "Numero") ?? extractTagContent(itemXml, "Number");
-    const complement = extractTagContent(itemXml, "Complemento") ?? extractTagContent(itemXml, "Complement");
-    const neighborhood = extractTagContent(itemXml, "Bairro") ?? extractTagContent(itemXml, "Neighborhood");
-    const city = extractTagContent(itemXml, "Cidade") ?? extractTagContent(itemXml, "City") ?? "São Paulo";
-    const state = (extractTagContent(itemXml, "Estado") ?? extractTagContent(itemXml, "State") ?? "SP")
-      .toUpperCase()
-      .slice(0, 2);
-    const postalCode = extractTagContent(itemXml, "CEP") ?? extractTagContent(itemXml, "PostalCode");
-    const latitude = extractTagContent(itemXml, "Latitude");
-    const longitude = extractTagContent(itemXml, "Longitude");
-
-    const photoUrls: string[] = [];
-    const fotosBlock = extractTagContent(itemXml, "Fotos") ?? extractTagContent(itemXml, "Media") ?? itemXml;
-    const urlMatches = fotosBlock.match(/https?:\/\/[^\s"'<>]+/gi) || [];
-    for (const url of urlMatches) {
-      if (!photoUrls.includes(url)) photoUrls.push(url);
-    }
-
-    const features: string[] = [];
-    const itemsBlock = extractTagContent(itemXml, "Caracteristicas") ?? extractTagContent(itemXml, "Features");
-    if (itemsBlock) {
-      const items = extractAllTagContents(itemsBlock, "Item");
-      features.push(...items);
-    }
+    const priceSaleNode = firstElement(item, "PrecoVenda", "ValorVenda", "Price", "ListPrice", "SalePrice");
+    const priceRentNode = firstElement(item, "PrecoLocacao", "ValorLocacao", "RentPrice", "RentalPrice");
+    const currencyAttr = (node: XmlElementNode | undefined): string | undefined =>
+      node?.attributes["currency"] ?? node?.attributes["moeda"];
+    const stateNode = firstElement(item, "UF", "Estado", "State");
 
     return {
-      code: code ?? undefined,
-      propertyType: propertyType ?? undefined,
-      transactionType: transactionType ?? undefined,
-      title: title ?? undefined,
-      description: description ?? undefined,
-      priceSale: priceSale ?? undefined,
-      priceRent: priceRent ?? undefined,
-      condoFee: condoFee ?? undefined,
-      iptuAnnual: iptuAnnual ?? undefined,
-      usableArea: usableArea ?? undefined,
-      totalArea: totalArea ?? undefined,
-      bedrooms: bedrooms ?? undefined,
-      suites: suites ?? undefined,
-      bathrooms: bathrooms ?? undefined,
-      parkingSpaces: parkingSpaces ?? undefined,
-      street: street ?? undefined,
-      number: number ?? undefined,
-      complement: complement ?? undefined,
-      neighborhood: neighborhood ?? undefined,
-      city: city ?? undefined,
-      state: state ?? undefined,
-      postalCode: postalCode ?? undefined,
-      latitude: latitude ?? undefined,
-      longitude: longitude ?? undefined,
-      photoUrls,
-      features,
+      code: firstLeaf(item, "ExternalId", "CodigoImovel", "ListingID", "Code"),
+      propertyType: firstLeaf(item, "TipoImovel", "PropertyType", "Tipo"),
+      transactionType: firstLeaf(item, "TransactionType", "Finalidade", "TipoNegocio"),
+      status: firstLeaf(item, "Status", "StatusImovel", "Situacao"),
+      title: firstLeaf(item, "Title", "Titulo"),
+      description: firstLeaf(item, "Description", "Descricao"),
+      priceSale: leafText(priceSaleNode),
+      priceRent: leafText(priceRentNode),
+      priceCurrency: currencyAttr(priceSaleNode) ?? currencyAttr(priceRentNode),
+      condoFee: firstLeaf(item, "ValorCondominio", "CondoFee", "TaxaCondominio", "PropertyAdministrationFee"),
+      iptuAnnual: firstLeaf(item, "ValorIPTU", "IPTU", "PropertyTax", "YearlyTax"),
+      usableArea: firstLeaf(item, "AreaUtil", "AreaPrivativa", "LivingArea"),
+      totalArea: firstLeaf(item, "AreaTotal", "TotalArea"),
+      lotArea: firstLeaf(item, "AreaTerreno", "LotArea"),
+      bedrooms: firstLeaf(item, "QtdDormitorios", "Bedrooms", "Quartos"),
+      suites: firstLeaf(item, "QtdSuites", "Suites"),
+      bathrooms: firstLeaf(item, "QtdBanheiros", "Bathrooms"),
+      parkingSpaces: firstLeaf(item, "QtdVagas", "Garage", "Vagas"),
+      // <Endereco> só vale como logradouro quando é folha; como bloco
+      // agrupador ele contém os demais campos.
+      street: firstLeaf(item, "Logradouro", "Street", "Endereco", "Address"),
+      number: firstLeaf(item, "Numero", "Number", "StreetNumber"),
+      complement: firstLeaf(item, "Complemento", "Complement"),
+      unitNumber: firstLeaf(item, "Unidade", "NumeroUnidade", "UnitNumber"),
+      tower: firstLeaf(item, "Torre", "Bloco", "Tower"),
+      floor: firstLeaf(item, "Andar", "Floor"),
+      neighborhood: firstLeaf(item, "Bairro", "Neighborhood"),
+      city: firstLeaf(item, "Cidade", "City"),
+      state: stateNode?.attributes["abbreviation"] ?? leafText(stateNode),
+      postalCode: firstLeaf(item, "CEP", "PostalCode"),
+      latitude: firstLeaf(item, "Latitude"),
+      longitude: firstLeaf(item, "Longitude"),
+      photoUrls: collectPhotoUrls(item),
+      features: collectFeatures(item),
     };
   }
 
   /**
    * Mapeia um fragmento XML para as entidades canônicas PIBRAS.
+   * Itens de feed entram com `published: false` — publicação exige aprovação.
    */
   public static mapXmlItem(itemXml: string, options?: { batch_id?: string; source_system?: "zap_vivareal" | "olx" | "xml_generic" }): ZapXMLMappedBundle {
     const sourceSystem = options?.source_system ?? "zap_vivareal";
-    const parsed = this.parseItem(itemXml);
+    const rawXml = toText(itemXml);
+    const parsed = this.parseItem(rawXml);
+    const warnings: string[] = [];
 
+    // O digest é calculado sobre o XML original, não sobre a interpretação,
+    // para que a prova de origem seja reproduzível a partir do feed.
     const receipt = RawReceiver.receive({
       source_system: sourceSystem,
       source_record_id: parsed.code,
-      payload: parsed as unknown as Record<string, unknown>,
+      payload: { raw_xml: rawXml },
       sync_batch_id: options?.batch_id,
     });
 
@@ -245,42 +551,51 @@ export class ZapXMLMapper {
     const unitId = randomUUID();
     const propertyId = randomUUID();
 
-    const lat = parsed.latitude ? Number(parsed.latitude) : null;
-    const lng = parsed.longitude ? Number(parsed.longitude) : null;
+    const state = normalizeUF(parsed.state);
+    if (parsed.state !== undefined && state === null) warnings.push("state_unrecognized");
+    const street = parsed.street ?? null;
+    const number = parsed.number ?? null;
+    const neighborhood = parsed.neighborhood ?? null;
+    const city = parsed.city ?? null;
 
     const address: Address = {
-      street: parsed.street ?? null,
-      number: parsed.number ?? null,
+      street,
+      number,
       complement: parsed.complement ?? null,
       neighborhood_id: null,
-      neighborhood_raw: parsed.neighborhood ?? null,
-      city: parsed.city ?? null,
-      state: parsed.state ?? null,
-      postal_code: parsed.postalCode ? parsed.postalCode.replace(/\D/g, "") : null,
+      neighborhood_raw: neighborhood,
+      city,
+      state,
+      postal_code: normalizePostalCode(parsed.postalCode) || null,
       country: "BR",
-      latitude: lat && !isNaN(lat) ? lat : null,
-      longitude: lng && !isNaN(lng) ? lng : null,
-      formatted: `${parsed.street || ""}, ${parsed.number || "s/n"} - ${parsed.neighborhood || ""}, ${parsed.city || ""}/${parsed.state || ""}`.trim(),
+      latitude: parseCoordinate(parsed.latitude, 90),
+      longitude: parseCoordinate(parsed.longitude, 180),
+      formatted: formatAddressLine({ street, number, neighborhood, city, state }),
     };
 
     const usableArea = parseAreaM2(parsed.usableArea);
     const totalArea = parseAreaM2(parsed.totalArea);
-    const bedrooms = parseInteger(parsed.bedrooms);
-    const suites = parseInteger(parsed.suites);
-    const bathrooms = parseInteger(parsed.bathrooms);
-    const parking = parseInteger(parsed.parkingSpaces);
+    const lotArea = parseAreaM2(parsed.lotArea);
+    const bedrooms = parseNonNegativeInteger(parsed.bedrooms);
+    const suites = parseNonNegativeInteger(parsed.suites);
+    const bathrooms = parseNonNegativeInteger(parsed.bathrooms);
+    const parking = parseNonNegativeInteger(parsed.parkingSpaces);
+    const floor = parseInteger(parsed.floor);
 
-    const askingPrice = parseBRLToCentavos(parsed.priceSale);
-    const rentPrice = parseBRLToCentavos(parsed.priceRent);
+    const askingPrice = priceWithCurrency(parsed.priceSale, parsed.priceCurrency, warnings);
+    const rentPrice = priceWithCurrency(parsed.priceRent, parsed.priceCurrency, warnings);
     const condoFee = parseBRLToCentavos(parsed.condoFee);
     const iptuAnnual = parseBRLToCentavos(parsed.iptuAnnual);
 
     // O <Numero> do feed é o número do logradouro, não da unidade. Reutilizá-lo
     // como unit_number colapsava todos os apartamentos de um mesmo endereço
     // na mesma chave determinística de deduplicação.
-    const unitNumber = extractUnitNumber(parsed.complement);
+    const unitToken = normalizeUnitToken(parsed.unitNumber) ?? normalizeUnitToken(extractUnitNumber(parsed.complement));
+    const unitNumber = unitToken ? unitToken.toUpperCase() : null;
     const dedupeKey = buildUnitDedupeKey({
       address,
+      tower: parsed.tower,
+      floor: floor ?? null,
       unit_number: unitNumber,
     });
     const addrKey = buildNormalizedAddressKey(address);
@@ -291,6 +606,11 @@ export class ZapXMLMapper {
       parking_spaces: parking ?? null,
     });
 
+    const propertyType = classifyPropertyType(parsed.propertyType);
+    if (!propertyType.recognized) warnings.push("property_type_unrecognized");
+    const transaction = classifyTransactionType(parsed.transactionType);
+    const status = classifyPropertyStatus(parsed.status);
+
     const audit: AuditStamp = {
       created_at: now,
       updated_at: now,
@@ -299,22 +619,8 @@ export class ZapXMLMapper {
       version: 1,
       record_state: "draft",
       completeness_score: usableArea && askingPrice && parsed.neighborhood ? 85 : 55,
+      ...(warnings.length > 0 ? { data_quality: { missing_fields: [], warnings } } : {}),
     };
-
-    let pType: PropertyType = "apartment";
-    if (parsed.propertyType) {
-      const cleanType = parsed.propertyType.toLowerCase();
-      if (cleanType.includes("cobertura")) pType = "penthouse";
-      else if (cleanType.includes("casa")) pType = "house";
-      else if (cleanType.includes("terreno")) pType = "land";
-      else if (cleanType.includes("comercial") || cleanType.includes("sala")) pType = "commercial_room";
-    }
-
-    let tType: TransactionType = "sale";
-    if (parsed.transactionType) {
-      const cleanTrans = parsed.transactionType.toLowerCase();
-      if (cleanTrans.includes("loca") || cleanTrans.includes("aluguel")) tType = "rent";
-    }
 
     const unit: Unit = {
       id: unitId,
@@ -326,14 +632,14 @@ export class ZapXMLMapper {
       duplicate_of_unit_id: null,
       dedupe_confidence: null,
       dedupe_review_state: "unreviewed",
-      property_type: pType,
+      property_type: propertyType.value,
       address,
       unit_number: unitNumber,
-      tower: null,
-      floor: null,
+      tower: parsed.tower ?? null,
+      floor: floor ?? null,
       usable_area_m2: usableArea ?? null,
       total_area_m2: totalArea ?? null,
-      lot_area_m2: null,
+      lot_area_m2: lotArea ?? null,
       bedrooms: bedrooms ?? null,
       suites: suites ?? null,
       bathrooms: bathrooms ?? null,
@@ -355,18 +661,18 @@ export class ZapXMLMapper {
       external_ids: externalIds,
       unit_id: unitId,
       building_id: null,
-      transaction_type: tType,
-      property_status: "available",
+      transaction_type: transaction.value,
+      property_status: status.value,
       availability: "available",
       asking_price: askingPrice,
       rent_price: rentPrice,
       min_accepted_price: undefined,
       exclusive: false,
       exclusivity_until: null,
-      headline: parsed.title ?? `Imóvel em ${parsed.neighborhood || parsed.city || "São Paulo"}`,
+      headline: parsed.title ?? `Imóvel em ${parsed.neighborhood || parsed.city || "local não informado"}`,
       summary: parsed.description ?? null,
       primary_broker_id: null,
-      published: true,
+      published: false,
       last_price_change_at: null,
       owners: [],
       brokers: [],
@@ -389,7 +695,6 @@ export class ZapXMLMapper {
       duration_s: null,
       order_index: idx,
       caption: null,
-      media_rights: "licensed",
       visibility: "public",
       is_cover: idx === 0,
       checksum: null,

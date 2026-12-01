@@ -1,0 +1,87 @@
+{
+  "id": "f3b9d1e7-2c48-4a6f-8e13-5a9c7b2d4e60",
+  "tenant_id": "0c6e2a84-7f19-4d3b-a5c2-8e1f4b7d9a35",
+  "resource_type": "property",
+  "resource_id": "9b2e7c84-1d3a-4f6b-8a21-7c0f5e9d4a11",
+  "exposure_level": "restricted",
+  "rules": [
+    {
+      "id": "6b1d4f8a-3c72-4e95-a0d8-2f7c9e1b5a43",
+      "priority": 0,
+      "effect": "allow",
+      "actions": ["read"],
+      "fields": [
+        "headline",
+        "summary",
+        "transaction_type",
+        "property_status",
+        "property_type",
+        "usable_area_m2",
+        "bedrooms",
+        "suites",
+        "parking_spaces",
+        "address.neighborhood_id",
+        "address.city",
+        "address.state"
+      ],
+      "roles": [],
+      "conditions": {},
+      "reason_code": "public_listing_fields"
+    },
+    {
+      "id": "9e4a2c7d-5f18-4b63-8d0e-1a6c3f9b7e52",
+      "priority": 0,
+      "effect": "deny",
+      "actions": ["read", "export", "send", "publish"],
+      "fields": [
+        "address.street",
+        "address.number",
+        "address.complement",
+        "min_accepted_price",
+        "owner",
+        "matricula",
+        "intelligence",
+        "documents"
+      ],
+      "roles": [],
+      "conditions": {},
+      "reason_code": "sensitive_field_default_deny"
+    },
+    {
+      "id": "3f7b9e1c-6a25-4d84-b0c3-8e2d5a7f1b96",
+      "priority": 0,
+      "effect": "deny",
+      "actions": ["read", "publish"],
+      "fields": ["asking_price"],
+      "roles": ["public", "portal"],
+      "conditions": {},
+      "reason_code": "price_on_request"
+    },
+    {
+      "id": "1c5e8a3f-7d92-4b16-a4e0-6b9d2c8f3a71",
+      "priority": 10,
+      "effect": "allow",
+      "actions": ["read"],
+      "fields": ["address.street", "address.number", "address.complement"],
+      "roles": ["broker"],
+      "conditions": { "broker_is_assigned": true },
+      "reason_code": "assigned_broker_address_access"
+    },
+    {
+      "id": "8a3d6f2b-4e71-4c95-9b08-2d7e1f5c3a64",
+      "priority": 20,
+      "effect": "allow",
+      "actions": ["read"],
+      "fields": ["min_accepted_price", "owner"],
+      "roles": ["director"],
+      "conditions": {},
+      "reason_code": "director_commercial_access"
+    }
+  ],
+  "requires_approval_for": ["export", "send"],
+  "allowed_channels": ["website", "crm", "off_market_pdf"],
+  "default_decision": "deny",
+  "audit_sensitive_reads": true,
+  "created_at": "2026-06-20T12:00:00Z",
+  "updated_at": "2026-06-20T12:00:00Z"
+}

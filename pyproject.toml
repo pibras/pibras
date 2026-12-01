@@ -1,13 +1,34 @@
 [project]
 name = "pibras-standard"
+# Project version stays at 0.1.0: uv.lock records the virtual root package at
+# this exact version, so bumping it here would fail `uv lock --check` without a
+# coordinated lockfile update. The *standard* version in force is v0.2
+# (docs/PIBRAS-STANDARD-v0.2.md, accepted via PIBRAS-RFC-001).
 version = "0.1.0"
-description = "Executable PIBRAS public standard checks"
+description = "Executable PIBRAS public standard checks (conformance runner, schema.org exporter, governance gates)"
 readme = "README.md"
+# Exact pin = canonical CI toolchain, not a consumer floor. See README "Status do empacotamento".
 requires-python = "==3.13.9"
+license = "Apache-2.0"
+license-files = ["LICENSE", "LICENSE-CODE", "LICENSE-DOCS"]
+keywords = ["pibras", "real-estate", "imoveis", "json-schema", "conformance", "lgpd"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Natural Language :: Portuguese (Brazilian)",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+]
 dependencies = [
     "jsonschema[format]==4.26.0",
     "PyYAML==6.0.3",
 ]
+
+[project.urls]
+Repository = "https://github.com/pibras/pibras"
+Documentation = "https://github.com/pibras/pibras#readme"
+Standard = "https://github.com/pibras/pibras/blob/main/docs/PIBRAS-STANDARD-v0.2.md"
+Licensing = "https://github.com/pibras/pibras/blob/main/licenses/APPLICABILITY.md"
 
 [dependency-groups]
 dev = [

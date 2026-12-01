@@ -226,3 +226,24 @@ antecipar o número da versão não anteciparia a maturidade.
    a aceitação da RFC. `LICENSE` continua com "License decision pending".
 4. **RESO permanece fora de escopo** por questão jurídica registrada em
    `mappings/reso-to-pibras.md`, não por limitação técnica.
+
+## Notas de verificação pós-aceitação (errata, 2026-12-01)
+
+> As notas abaixo foram **acrescentadas** depois da aceitação, conforme a regra
+> de errata de `RFC_PROCESS.md` (§`review_reference` imutável). O texto
+> aceito acima, a decisão e o `review_reference` não foram alterados. As notas
+> corrigem afirmações factuais que não se sustentavam no repositório na data
+> da aceitação ou que foram superadas depois. Verificação feita contra a
+> revisão `5411f62`.
+
+| # | Trecho da RFC | Verificação | Situação |
+|---|---|---|---|
+| N1 | Metadados, "Revisores": "PR de aceitação (URL registrada no merge)" | O `review_reference` registrado é `https://github.com/pibras/pibras/pull/9` (`governance/release-policy.yaml`, gate `rfc`), e o commit de aceitação é `dfe3337` | Esclarecido |
+| N2 | Nota de aceitação: "Aceita conforme `RFC_PROCESS.md`: aprovação registrada de mantenedor nomeado com referência imutável" | Na data da aceitação, essa regra **não** estava escrita em `RFC_PROCESS.md`. Ela vivia em `schema/release-policy.schema.json` (`minContains: 1`), em `scripts/validate_release_policy.py` e em `docs/plans/pibras-10-of-10-amendment-notes.md` (Amendment 001). A regra foi formalizada em `RFC_PROCESS.md` em 2026-12-01 (§Critérios de aceitação, §Quórum), e esta RFC aparece lá como precedente pré-2026-12-01 | Corrigido no processo |
+| N3 | §Entidades e campos afetados: "Detalhe completo com antes/depois em `docs/migrations/v0.1.0-to-v0.2.md`" | Na aceitação, o guia só cobria 2 das 5 mudanças breaking (`change_type`, `trust_tier`), além de citar caminhos inexistentes (`PIBRAS-STANDARD-v0.2-draft.md`, `samples/`). O guia foi completado em 2026-12-01 com as 5 breaking, as aditivas, auditoria, SQL e rollback, e traz uma tabela de rastreabilidade com cada linha desta RFC (§0 do guia) | Corrigido no guia |
+| N4 | Tabela aditiva: "34 objetos passam a `.strict()`" | Medido: `3d8d01a` acrescentou **35** ocorrências de `.strict()` em `types/mbras.ts` (a mensagem do commit cita 34 schemas). Com as 8 que já existiam, há **43** ocorrências em `5411f62`. O gate `PIBRAS-PAR-006` cobre todas | Contagem corrigida |
+| N5 | Classificação de `property_public` e das mudanças Zod como "aditivas" | Correta para o contrato JSON Schema canônico. Para quem publicava a partir de `property_full`, que a v0.1.0 descrevia como "view de leitura (site / portais / CRM)", e para quem dependia da tolerância do SDK Zod, o efeito é incompatível. O guia de migração trata esses itens como B5, com o rigor das breaking | Esclarecido |
+| N6 | §Plano de migração, consulta de soma de `ownership` | A consulta sugerida só cobre o eixo `unit_id`. O guia (B3) cobre `unit_id` e `property_id` e explica que o trigger diferido não revalida linhas preexistentes | Corrigido no guia |
+| N7 | §Testes de conformidade: "Todos rodam em CI a cada PR", incluindo `tests/postgres/property_public.sql` | Na aceitação e em `5411f62`, o CI aplicava `db/schema.sql`, mas **não** executava `tests/postgres/property_public.sql`. O caso default-deny exigido por `RFC_PROCESS.md` só era verificado localmente. A integração ao job `contracts` cabe à frente M5 da rodada de remediação `pibras-improve-20261201-0057`; confira `.github/workflows/ci.yml` na revisão em uso | Aberto até o merge de M5 |
+| N8 | Questão aberta 3: "`LICENSE` continua com 'License decision pending'" | Superado: licença dual Apache-2.0 + CC BY 4.0 adotada em 2026-08-23 (gate `legal`, `phase: legal_approved`), e licenciante nomeado em `LICENSE` em 2026-12-01. A adoção foi uma aprovação do mantenedor, sem parecer jurídico externo (`GOVERNANCE.md`) | Superado |
+| N9 | Proposta, item 2: "`README.md` passa a apontar a v0.2 como fonte de verdade, movendo a v0.1.0 para histórico" | `docs/VERSIONING.md` e `docs/PIBRAS-STANDARD-v0.2.md` declaram desde 2026-12-01 a v0.2 como única fonte normativa e a v0.1.0 como baseline histórica / compatibilidade v1. Em `5411f62`, o índice do `README.md` ainda chamava `PROPERTY-STANDARD-v0.1.md` de "fonte de verdade" (linha 14). Corrigir isso cabe à frente M6 | Aberto até o merge de M6 |

@@ -75,9 +75,9 @@ Origem: `property_public`. Alvo: schema.org V30.0.
 | `city` | `addressLocality` | PostalAddress | exato | |
 | `state` | `addressRegion` | PostalAddress | exato | UF |
 | `neighborhood_id` | — | — | **omitido** | UUID interno; sem nome resolvido em `property_public` |
-| `latitude_approx` | `latitude` | GeoCoordinates | **degradado** | Já arredondado (~1 km) na origem quando a política exige |
+| `latitude_approx` | `latitude` | GeoCoordinates | **degradado** | Sempre arredondado a 2 casas (~1 km) na origem; nulo com `address_display = 'hidden'` |
 | `longitude_approx` | `longitude` | GeoCoordinates | **degradado** | Idem |
-| `building_name` | `name` | Accommodation | exato | |
+| `building_name` | `name` | Accommodation | **condicional** | Só com `address_display = 'full'`; nulo em `approximate` e `hidden` (o nome do edifício revelaria o endereço exato) |
 | `amenities` | `amenityFeature[]` | Accommodation | **lossy** | Texto é preservado, mas não há vocabulário controlado compartilhado |
 | `updated_at` | `datePosted` | RealEstateListing | **aproximado** | `datePosted` é publicação; `updated_at` é última alteração |
 
@@ -85,6 +85,28 @@ Campos **ausentes por construção** (não existem em `property_public`, logo
 nunca são publicáveis): `matricula`, coordenadas exatas, `liquidity_score`,
 `match_score`, `rarity_score`, `off_market_potential`, dados de proprietário,
 documentos, endereço completo (logradouro e número).
+
+O contrato JSON da linha de origem é `PropertyPublic`
+(`schema/mbras.schema.json`), com exatamente as colunas da view;
+`scripts/check_deep_contract_parity.py` falha se as duas divergirem.
+
+## Tratamento de `address_display`
+
+`property_public` aplica o `address_display` do listing público escolhido
+antes de qualquer exportação. O exportador schema.org recebe o resultado e
+omite campos nulos; ele não reintroduz dados mascarados.
+
+| `address_display` | `addressLocality` / `addressRegion` | `geo` (`latitude`/`longitude`) | `name` (edifício) | Bairro |
+|---|---|---|---|---|
+| `full` | emitidos | 2 casas decimais (~1 km) | emitido | `neighborhood_id` interno (omitido na saída) |
+| `approximate` | emitidos | 2 casas decimais (~1 km) | **omitido** (nulo na origem) | idem |
+| `hidden` | **omitidos** | **omitidos** | **omitido** | **omitido** |
+
+Logradouro e número nunca chegam ao exportador, em nenhum modo. Só entram na
+view listings `public` + `published` + `active`, não expirados, em canal
+ativo do tipo `website`, `portal`, `paid_ad` ou `landing_page`; canais
+internos ou um-a-um (`crm`, `broker_network`, `off_market_pdf`, `whatsapp`,
+`email`) nunca alimentam a projeção pública.
 
 ## Crosswalk de enums
 

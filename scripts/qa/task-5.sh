@@ -6,7 +6,9 @@ set -euo pipefail
 REPORT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --report) REPORT="$2"; shift 2 ;;
+    --report)
+      [[ $# -ge 2 ]] || { echo "--report needs a value" >&2; exit 2; }
+      REPORT="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -42,10 +44,11 @@ run_ok() {
   fi
 }
 
+# Non-login shell: the user's profile must not change PATH or tool versions.
 run_shell_ok() {
   local name="$1"
   local command="$2"
-  run_ok "$name" bash -lc "$command"
+  run_ok "$name" bash -c "$command"
 }
 
 # Real repo contract surfaces must be fully reconciled: parity green.

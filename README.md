@@ -4,58 +4,188 @@ Camada e padrão aberto para organizar, importar, normalizar, governar e distrib
 
 **PIBRAS é o padrão; a stack é apenas uma forma de implementar.**
 
+- **Norma vigente:** [`docs/PIBRAS-STANDARD-v0.2.md`](docs/PIBRAS-STANDARD-v0.2.md), aceita via [PIBRAS-RFC-001](docs/rfcs/accepted-001-v0.2-reconciliation.md) em 2026-08-21.
+- **Contrato executável:** [`schema/mbras.schema.json`](schema/mbras.schema.json) (JSON Schema 2020-12), espelhado em [`types/mbras.ts`](types/mbras.ts) (Zod/TypeScript), [`db/schema.sql`](db/schema.sql) (PostgreSQL 16) e [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1).
+- **Licença:** `Apache-2.0 AND CC-BY-4.0`. Veja [Licenciamento](#licenciamento).
+- **Estágio:** padrão aceito, **sem release publicado** e sem programa de certificação. Veja [Estágio atual e próximos passos](#estágio-atual-e-próximos-passos).
+
+## Adote o PIBRAS em 15 minutos
+
+Este roteiro leva você de um clone limpo até validar o **seu** payload e entender o que a conformidade prova.
+
+### 1. Clone e instale (≈2 min)
+
+O caminho de referência usa as mesmas versões do CI: Python `3.13.9` via uv `0.9.7`, e opcionalmente Node `22.22.3` com npm `10.9.8`.
+
+```bash
+git clone https://github.com/pibras/pibras.git && cd pibras
+uv sync --frozen --no-default-groups   # só o necessário para validar: jsonschema + PyYAML
+npm ci                                 # opcional: tipos Zod/TypeScript e implementação de referência
+```
+
+O contrato é um JSON Schema 2020-12 comum. Qualquer validador 2020-12 **com verificação de `format` ligada** (UUID, `date-time`, URI) serve; uv e Node são apenas o caminho de referência.
+
+### 2. Valide um payload contra o schema (≈5 min)
+
+Cada entidade canônica é um `$defs` do schema: `Property`, `Unit`, `Building`, `Listing`, `ExposurePolicy`, `Party`, `Ownership`, `MediaAsset`, `DataSubjectRequest` e outras. Troque o arquivo e a entidade pelos seus:
+
+```bash
+uv run --no-sync python - examples/property.sample.json Property <<'PY'
+import json, sys
+from jsonschema import Draft202012Validator
+
+path, entity = sys.argv[1], sys.argv[2]
+schema = json.load(open("schema/mbras.schema.json", encoding="utf-8"))
+root = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
+validator = root.evolve(schema=schema["$defs"][entity])
+errors = sorted(validator.iter_errors(json.load(open(path, encoding="utf-8"))), key=lambda e: e.json_path)
+for error in errors:
+    print(f"FAIL {path} {error.json_path}: {error.message}")
+print(f"PASS {path} ({entity})" if not errors else f"{len(errors)} erro(s)")
+sys.exit(1 if errors else 0)
+PY
+```
+
+Saída esperada: `PASS examples/property.sample.json (Property)`. Um erro aponta o caminho exato, por exemplo `FAIL … $.asking_price.amount: 17500000.5 is not of type 'integer'`.
+
+Em TypeScript, os mesmos contratos existem como schemas Zod:
+
+```bash
+node --experimental-strip-types --no-warnings --input-type=module -e '
+import { readFileSync } from "node:fs";
+import { Property } from "./types/mbras.ts";
+const result = Property.safeParse(JSON.parse(readFileSync("examples/property.sample.json", "utf-8")));
+console.log(result.success ? "PASS" : result.error.issues);
+'
+```
+
+> **Dica:** o Zod exige UUIDs RFC 9562 reais, com bits de versão e variante válidos. O JSON Schema só verifica a forma `8-4-4-4-12`. Use UUIDs v4/v7 gerados de verdade para passar nos dois.
+
+Convenções que mais causam erro: dinheiro é `{ "amount": <inteiro em centavos>, "currency": "BRL" }`, instantes são ISO 8601 UTC, áreas em m² e coordenadas em WGS84.
+
+### 3. Parta dos exemplos (≈3 min)
+
+Os exemplos descrevem **o mesmo imóvel fictício** (`EX18495`) em cada superfície do padrão e não carregam dados de nenhuma empresa real.
+
+| Arquivo | Contrato | O que mostra | Como verificar |
+|---|---|---|---|
+| [`examples/property.sample.json`](examples/property.sample.json) | `$defs/Property` | Visão **interna completa**: `external_ids[]` com namespace `example`, `code` de compatibilidade, `owners`, `intelligence` e `min_accepted_price`. Contém campos sensíveis e nunca deve ser publicada. | Passo 2 com `Property` |
+| [`examples/listing.masked.sample.json`](examples/listing.masked.sample.json) | `$defs/Listing` | Anúncio público com `price_display: "on_request"` e `address_display: "approximate"`. Mostra a separação entre título/descrição públicos e internos. | Passo 2 com `Listing` |
+| [`examples/property.public.sample.json`](examples/property.public.sample.json) | Linha da view `property_public` (`db/schema.sql`) | Projeção pública minimizada desse anúncio. O preço vem `null` (sob consulta), as coordenadas têm duas casas decimais e não há endereço, matrícula, PII nem scores. | `uv run scripts/export_schema_org.py --input examples/property.public.sample.json --round-trip` |
+| [`examples/exposure-policy.sample.json`](examples/exposure-policy.sample.json) | `$defs/ExposurePolicy` | Política default-deny com prioridade, papéis e campos sensíveis. Decisões esperadas na tabela abaixo. | Passo 2 com `ExposurePolicy` |
+| [`examples/import-batch.sample.csv`](examples/import-batch.sample.csv) | Entrada de importação (`GenericCSVMapper`) | CSV brasileiro RFC 4180 (UTF-8, vírgula, aspas) com preços `"R$ 4.250.000,00"`, áreas `"182,50"` e complemento com vírgula. | Ver alerta abaixo |
+
+Decisões esperadas para `exposure-policy.sample.json`, pela semântica normativa de [`docs/exposure-policy.md`](docs/exposure-policy.md) (calculadas com o avaliador do runner de conformidade):
+
+| Papel | Ação | Campo | Decisão | `reason_code` |
+|---|---|---|---|---|
+| `public` | `read` | `headline` | `allow` | `public_listing_fields` |
+| `public` | `read` | `address.number` | `deny` | `sensitive_field_default_deny` |
+| `public` | `read` | `asking_price` | `deny` | `price_on_request` |
+| `broker` (atribuído) | `read` | `address.street` | `allow` | `assigned_broker_address_access` (prioridade 10 vence deny de prioridade 0) |
+| `director` | `read` | `owner.tax_id` | `allow` | `director_commercial_access` (prioridade 20) |
+| `director` | `read` | `address.street` | `deny` | `sensitive_field_default_deny` |
+| `public` | `read` | `audit.created_by` | `deny` | `default_decision` |
+
+Notas de adoção:
+
+- **Endereço aproximado ainda expõe o nome do edifício.** Em `property_public`, `address_display: "approximate"` mantém `building_name`; só `hidden` o remove. Se o nome do edifício identifica o imóvel, use `hidden` ou deixe o nome vazio. No exemplo ele é `null`.
+- **O avaliador TypeScript de referência é parcial.** `src/policy/evaluator.ts` não aplica `conditions` nem a precedência por campo da norma. Veja a [matriz de implementação](docs/profiles/high-end-brokerage-implementation-matrix.md) e não o use como prova de conformidade.
+
+> **Alerta: não importe este CSV com `npm run cli -- import-csv`.** O CLI de referência divide linhas por vírgula sem tratar aspas. Com este arquivo, ele **corrompe valores em silêncio** e ainda reporta sucesso: área útil vira o número da unidade, quartos viram `50` e preços viram poucos centavos. Leia o CSV com um parser RFC 4180 e passe cada linha (objeto `cabeçalho -> valor`) para `GenericCSVMapper.mapRow`, que interpreta corretamente `"R$ 4.250.000,00"` como `425000000` centavos. O mapper genérico também ignora `codigo`, `tipo` e `finalidade` (todo registro vira `apartment`/`sale`/`draft`). Detalhes em [`mappings/`](#mapeamentos-e-crosswalks).
+
+### 4. Rode a conformidade e interprete o resultado (≈5 min)
+
+```bash
+uv run --no-sync scripts/validate_conformance.py
+```
+
+`PASS: conformance fixtures validated` significa que o corpus golden em [`tests/golden/`](tests/golden/), indexado por `conformance-cases.json`, se comporta como declarado. O corpus cobre:
+
+- payloads válidos e inválidos contra o schema;
+- decisões de `ExposurePolicy` (prioridade, empate deny/allow, `default_decision`);
+- projeção mascarada de `Listing`, sem vazamento de preço ou endereço;
+- limites estruturais da view `property_public`;
+- exportação schema.org com round-trip e casos negativos.
+
+**Como interpretar o escopo:**
+
+- O runner prova a **coerência dos artefatos de referência entre si**. Ele **não certifica** a sua implementação, e não existe selo, certificação nem programa de compatibilidade.
+- Cada gate prova só as regras que implementa. Por exemplo, `scripts/check_contract_parity.py` cobre seis classes de divergência (`PIBRAS-PAR-001` a `006`) e **não** prova paridade exaustiva entre schema, tipos e DDL. Não declare "paridade completa".
+- Para declarar aderência do seu sistema:
+  1. valide seus payloads reais (passo 2);
+  2. reproduza na sua stack os casos de `tests/golden/`, em especial as `expected_decisions` de política e as expectativas de projeção;
+  3. publique uma declaração de cobertura com capacidades suportadas, experimentais e ausentes, como pede o [perfil de aplicação](docs/profiles/high-end-brokerage-ux.md#9-declaração-de-cobertura).
+
+## Licenciamento
+
+O PIBRAS usa licença dual, adotada em 2026-08-23 no gate `legal` de [`governance/release-policy.yaml`](governance/release-policy.yaml). Identificador SPDX: `Apache-2.0 AND CC-BY-4.0`.
+
+| Licença | Cobre | Texto |
+|---|---|---|
+| Apache-2.0 | Código, schemas, tipos, DDL, scripts, validadores, testes e fixtures, `examples/`, `openapi.yaml`, `governance/*.yaml` e manifests | [`LICENSE-CODE`](LICENSE-CODE) |
+| CC BY 4.0 | Documentação e texto da especificação: `docs/**`, `*.md` da raiz e `mappings/*.md` | [`LICENSE-DOCS`](LICENSE-DOCS) |
+
+- O aviso raiz está em [`LICENSE`](LICENSE). O mapa por caminho, com os casos de fronteira resolvidos, está em [`licenses/APPLICABILITY.md`](licenses/APPLICABILITY.md). A proveniência e o SHA-256 dos textos estão em [`licenses/PROVENANCE.json`](licenses/PROVENANCE.json).
+- Ao reutilizar texto da especificação (CC BY 4.0), atribua "PIBRAS", inclua o link do repositório e da licença e indique se houve alterações.
+
 ## Status dos documentos
 
-O README é o índice de autoridade. Ele não substitui os documentos técnicos; ele define o papel de cada um.
+O README é o índice de autoridade. Ele não substitui os documentos técnicos; define o papel de cada um.
+
+**Regra de precedência:** em conflito técnico, decide [`docs/PIBRAS-STANDARD-v0.2.md`](docs/PIBRAS-STANDARD-v0.2.md) junto com os documentos marcados "Normativo v0.2". Os documentos v0.1 são histórico ou referência de compatibilidade e **não** decidem conflitos.
 
 | Documento | Status | Papel |
 |---|---|---|
-| [`docs/PIBRAS-STANDARD-v0.1.md`](docs/PIBRAS-STANDARD-v0.1.md) | Fundador / histórico | Consolidação original da visão, terminologia, manifesto e roadmap. Não é mais a fonte única para decisões técnicas. |
-| [`docs/PROPERTY-STANDARD-v0.1.md`](docs/PROPERTY-STANDARD-v0.1.md) | Baseline técnica v0.1.0 | Fonte de verdade dos artefatos atuais em `schema/`, `types/`, `db/` e `examples/`. |
-| [`docs/PIBRAS-STANDARD-v0.2.md`](docs/PIBRAS-STANDARD-v0.2.md) | Normativo v0.2 (aceito) | Padrão vigente, aceito via PIBRAS-RFC-001. Fonte de verdade; preserva boas decisões da v0.1.0 técnica e corrige lacunas de governança, LGPD, autorização e conformidade. |
-| [`docs/VERSIONING.md`](docs/VERSIONING.md) | Processo | Como versões, RFCs, compatibilidade e promoção de draft funcionam. |
+| [`docs/PIBRAS-STANDARD-v0.2.md`](docs/PIBRAS-STANDARD-v0.2.md) | **Normativo v0.2 (aceito)** | **Fonte normativa vigente**, aceita via PIBRAS-RFC-001 (2026-08-21). Preserva as boas decisões da v0.1.0 técnica e corrige lacunas de governança, LGPD, autorização e conformidade. |
+| [`docs/exposure-policy.md`](docs/exposure-policy.md) | Normativo v0.2 | Semântica de autorização e precedência de `ExposurePolicy`. |
+| [`docs/lgpd.md`](docs/lgpd.md) | Normativo v0.2 | Requisitos mínimos de LGPD, DSAR, retenção e auditoria. |
+| [`docs/privacy-operations.md`](docs/privacy-operations.md) | Normativo v0.2 | Controles operacionais: fluxo de dados, enriquecimento, Sync Service, sharing ledger e gates de produção. |
+| [`docs/entity-resolution.md`](docs/entity-resolution.md) | Normativo v0.2 | Deduplicação, survivorship e revisão. |
+| [`docs/PROPERTY-STANDARD-v0.1.md`](docs/PROPERTY-STANDARD-v0.1.md) | Baseline histórica v0.1.0 | Referência de compatibilidade v1 dos artefatos em `schema/`, `types/` e `db/`, cujos nomes de arquivo ficam preservados até v2.0. Não decide conflitos com a v0.2. |
+| [`docs/PIBRAS-STANDARD-v0.1.md`](docs/PIBRAS-STANDARD-v0.1.md) | Fundador / histórico | Consolidação original da visão, terminologia, manifesto e roadmap. |
+| [`docs/VERSIONING.md`](docs/VERSIONING.md) | Processo | Versões, RFCs, compatibilidade e promoção de draft. Sua tabela de versões ainda rotula a v0.1.0 como "Baseline técnica atual". Pela RFC-001 (item 2), prevalece a v0.2. |
 | [`GOVERNANCE.md`](GOVERNANCE.md) | Governança | Papéis, autoridade de mudança e rito de publicação. |
 | [`RFC_PROCESS.md`](RFC_PROCESS.md) | Processo | Como propor, revisar e aceitar mudanças normativas. |
-| [`docs/exposure-policy.md`](docs/exposure-policy.md) | Normativo v0.2 | Semântica de autorização e precedência `ExposurePolicy`. |
-| [`docs/lgpd.md`](docs/lgpd.md) | Normativo v0.2 | Requisitos mínimos de LGPD, DSAR, retenção e auditoria. |
-| [`docs/privacy-operations.md`](docs/privacy-operations.md) | Normativo v0.2 | Controles operacionais para fluxo de dados, enriquecimento, Sync Service, sharing ledger e gates de produção. |
-| [`docs/lgpd-mitos-e-realidade.md`](docs/lgpd-mitos-e-realidade.md) | Guia interpretativo | Comparação detalhada entre mitos populares, realidade jurídica e controles operacionais da LGPD. |
-| [`docs/entity-resolution.md`](docs/entity-resolution.md) | Normativo v0.2 | Regras de deduplicação, survivorship e revisão. |
+| [`docs/rfcs/`](docs/rfcs/) | RFCs | [PIBRAS-RFC-001](docs/rfcs/accepted-001-v0.2-reconciliation.md) aceita (v0.2). Os drafts de Offer FSM, Money/Settlement e Presentation Context não foram atribuídos e não têm efeito até aprovação. |
+| [`docs/lgpd-mitos-e-realidade.md`](docs/lgpd-mitos-e-realidade.md) | Guia interpretativo | Mitos populares, realidade jurídica e controles operacionais da LGPD. |
 | [`docs/vision/intermediacao-alto-padrao.md`](docs/vision/intermediacao-alto-padrao.md) | Informative Draft | Hipóteses sociotécnicas; não altera o core. |
 | [`docs/profiles/high-end-brokerage-ux.md`](docs/profiles/high-end-brokerage-ux.md) | Application Profile Draft | Resultados de interação e privacidade; sem certificação. |
 | [`docs/profiles/high-end-brokerage-implementation-matrix.md`](docs/profiles/high-end-brokerage-implementation-matrix.md) | Matriz informativa | Cobertura real e gaps; não declara paridade completa. |
-| [`docs/rfcs/`](docs/rfcs/) | RFCs | [PIBRAS-RFC-001](docs/rfcs/accepted-001-v0.2-reconciliation.md) aceita (v0.2); drafts de Offer FSM, Money/Settlement e Presentation Context não atribuídas, sem efeito até aprovação. |
-| [`mappings/v0.1.0-code-to-v0.2.md`](mappings/v0.1.0-code-to-v0.2.md) | Migração | De/Para entre artefatos atuais e o alvo v0.2. |
-
-## Decisão de reconciliação v0.2
-
-A v0.2 não deve apagar a baseline técnica atual. Ela deve preservar:
-
-- `Money` como `{ amount, currency }`, com `amount` em centavos;
-- `Building -> Unit -> Property`, com `Unit` como identidade física durável e âncora de deduplicação;
-- `ingestion_record` e `pending_change` como trilha bruta e fila de revisão;
-- `field_visibility` como compatibilidade de leitura, migrando para `ExposurePolicy`.
-
-A baseline técnica já contém os alvos de transição v0.2 para:
-
-- `external_ids[]` namespaced para substituir `code`/`mb_code` como identificador canônico;
-- `Organization` e `Tenant`;
-- `Party` e `Ownership` como evolução de `Owner` e `property_owners`;
-- `ExposurePolicy` com semântica default-deny;
-- `DataSubjectRequest` para LGPD/DSAR;
-- corpus de conformidade em `tests/golden/`.
+| [`mappings/v0.1.0-code-to-v0.2.md`](mappings/v0.1.0-code-to-v0.2.md) | Migração | De/Para entre a baseline v0.1.0 e a v0.2. |
 
 ## Arquivos técnicos
 
 | Arquivo | O que é | Observação |
 |---|---|---|
-| [`docs/PROPERTY-STANDARD-v0.1.md`](docs/PROPERTY-STANDARD-v0.1.md) | Especificação técnica v0.1.0 + notas de transição v0.2 | Atualizar junto com schema, tipos e DDL. |
-| [`schema/mbras.schema.json`](schema/mbras.schema.json) | JSON Schema draft 2020-12 com `$defs` (caminho de compatibilidade v1; nome preservado até v2.0) | Contrato formal de validação. |
+| [`schema/mbras.schema.json`](schema/mbras.schema.json) | JSON Schema draft 2020-12 com `$defs` | Contrato formal de validação. O nome do arquivo é caminho de compatibilidade v1, preservado até v2.0. |
+| [`types/mbras.ts`](types/mbras.ts) | Schemas Zod + tipos TypeScript inferidos | Espelho do JSON Schema; mesmo caminho de compatibilidade. |
 | [`openapi.yaml`](openapi.yaml) | OpenAPI 3.1 mínimo | Superfície API-first de referência para Unit, Property, Listing, ExposurePolicy e conformidade. |
-| [`types/mbras.ts`](types/mbras.ts) | Schemas Zod + tipos TypeScript inferidos (caminho de compatibilidade v1; nome preservado até v2.0) | Espelho de `schema/mbras.schema.json`. |
-| [`db/schema.sql`](db/schema.sql) | DDL Postgres | Tabelas, histórico, governança, índices e read model. |
-| [`examples/property.sample.json`](examples/property.sample.json) | Exemplo compatível v0.1.0 -> v0.2 | Mantém `code` e mostra `external_ids[]` durante a janela de transição. |
-| [`tests/golden/`](tests/golden/) | Fixtures de conformidade | Casos mínimos para evitar divergência entre implementações. |
+| [`db/schema.sql`](db/schema.sql) | DDL PostgreSQL 16 | Tabelas, histórico, governança, índices, read model e o limite público `property_public`. |
+| [`examples/`](examples/) | Exemplos de adoção | Ver [passo 3](#3-parta-dos-exemplos-3-min). |
+| [`tests/golden/`](tests/golden/) | Corpus de conformidade | Casos mínimos para evitar divergência entre implementações. |
+| [`src/`](src/) | Implementação de referência (TypeScript) | Conectores, deduplicação, survivorship, política, distribuição, API e CLI. **Não é normativa**; maturidade por item na matriz. |
+
+### Mapeamentos e crosswalks
+
+| Arquivo | Direção | Status |
+|---|---|---|
+| [`mappings/kenlo-to-pibras.md`](mappings/kenlo-to-pibras.md) | Kenlo (JSON) -> PIBRAS | Informativo; lacunas K1-K9 verificadas executando o mapper |
+| [`mappings/zap-vrsync-to-pibras.md`](mappings/zap-vrsync-to-pibras.md) | ZAP/VivaReal (XML) -> PIBRAS | Informativo; lacunas Z1-Z11 verificadas, cobertura VRSync parcial |
+| [`mappings/schema-org-to-pibras.md`](mappings/schema-org-to-pibras.md) | PIBRAS -> schema.org | Candidato executável (exportador + round-trip no runner) |
+| [`mappings/portal-feed-notes.md`](mappings/portal-feed-notes.md) | PIBRAS -> feed de portal | Notas de distribuição |
+| [`mappings/reso-to-pibras.md`](mappings/reso-to-pibras.md) | RESO <-> PIBRAS | Bloqueado preventivamente por revisão de licença |
+
+## Status do empacotamento
+
+| Superfície | Estado | Detalhe |
+|---|---|---|
+| npm (`package.json` 0.2.0) | **Preparado, não publicado** (`"private": true`) | `exports`: `.` e `./types` (schemas Zod), `./schema` (JSON Schema), `./openapi.yaml`, `./cli`, `./reference` (implementação de referência). `npm run build` usa [`tsconfig.build.json`](tsconfig.build.json) e emite `.js` + `.d.ts` em `dist/`; `prepack` recompila antes de empacotar. |
+| Binário `pibras` | Declarado, **ainda não executável** | `bin` aponta para `src/cli/pibras-cli.ts`, que não tem shebang e cuja detecção de execução direta falha via symlink. Use `npm run cli -- <comando> <arquivo>`. |
+| Python (`pyproject.toml`) | Projeto virtual, não distribuível | Sem `[build-system]`. A versão do projeto fica em `0.1.0` porque `uv.lock` registra a raiz nessa versão. |
+| Runtimes | Pins exatos | `engines` e `requires-python` fixam a toolchain do CI. Faixas para consumidores dependem da publicação. |
+
+Para publicar como pacote público (o nome-alvo discutido é `@pibras/schema`), faltam: decidir nome e escopo npm, remover `private`, definir faixas de runtime para consumidores e cortar um release assinado. A versão do **padrão** é a v0.2; a versão de cada artefato acima é só a do empacotamento.
 
 ## Decisões que sustentam o modelo
 
@@ -65,7 +195,9 @@ A baseline técnica já contém os alvos de transição v0.2 para:
 4. **Dados externos entram como sugestão** — fonte menos confiável não sobrescreve dado proprietário sem revisão.
 5. **Autorização por política** — `ExposurePolicy` é o alvo v0.2; `ExposureRule` permanece como compatibilidade.
 6. **LGPD por arquitetura** — controller/processor, finalidade, retenção e DSAR precisam existir como dados.
-7. **Conformidade verificável** — fixtures golden complementam documentação e schemas; cada gate deve declarar seu escopo e não implica paridade exaustiva.
+7. **Conformidade verificável** — fixtures golden complementam documentação e schemas; cada gate declara seu escopo e não implica paridade exaustiva.
+
+A v0.2 preserva da baseline técnica: `Money` como `{ amount, currency }` em centavos; `Building -> Unit -> Property`, com `Unit` como âncora de deduplicação; `ingestion_record` e `pending_change` como trilha bruta e fila de revisão; e `field_visibility` como compatibilidade de leitura, migrando para `ExposurePolicy`. Ela adiciona `external_ids[]` namespaced, `Organization`/`Tenant`, `Party`/`Ownership`, `ExposurePolicy` default-deny, `DataSubjectRequest` e o corpus de conformidade.
 
 ## Convenções atuais
 
@@ -73,36 +205,33 @@ Nomes `snake_case` · IDs `uuid` · instantes ISO 8601 UTC · dinheiro em centav
 
 Durante a janela de compatibilidade, `property.code` ainda existe para não quebrar consumidores. O alvo v0.2 é representar códigos de empresas em `external_ids[]`.
 
-## Verificação local
+## Verificação local (mantenedores)
 
-As versões canônicas são Python `3.13.9`, uv `0.9.7`, Node `22.22.3` e npm `10.9.8`.
-O estado Python é travado por `pyproject.toml` + `uv.lock`; o estado TypeScript é travado por `package.json` + `package-lock.json` v3.
-
-Bootstrap reproduzível:
+O roteiro completo de contribuição e de mantenedor fica em [`CONTRIBUTING.md`](CONTRIBUTING.md). Os checks canônicos, os mesmos do CI, são:
 
 ```bash
-uv sync --frozen
-npm ci
-```
-
-Checks canônicos:
-
-```bash
+uv sync --frozen && npm ci
 uv lock --check
-uv run scripts/validate_conformance.py  # inclui exportação/round-trip schema.org
+uv run scripts/validate_conformance.py      # inclui exportação/round-trip schema.org
 uv run scripts/validate_openapi.py
 uv run openapi-spec-validator openapi.yaml
+uv run scripts/check_contract_parity.py
+uv run scripts/check_identity.py
 npm run typecheck
 npm run test:types
-npm run export:types-manifest -- --out .omo/evidence/task-2-types-manifest.json
-scripts/qa/task-2.sh --report .omo/evidence/task-2-manifest.json
 ```
 
-Os validadores standalone continuam sendo executados via `uv run scripts/...`; não use chamadas diretas como `python3 scripts/validate_*.py`.
+Execute os validadores via `uv run scripts/...`, não com `python3 scripts/validate_*.py`.
 
-## Próximos passos
+## Estágio atual e próximos passos
+
+Estado em 2026-12-01: `governance/release-policy.yaml` está em `phase: legal_approved`. Os gates `identity`, `rfc` e `legal` foram aprovados por um único mantenedor, sem revisão independente registrada. Não há tag nem release assinado, nem pacote publicado.
 
 1. ~~Fechar o De/Para em [`mappings/v0.1.0-code-to-v0.2.md`](mappings/v0.1.0-code-to-v0.2.md).~~ Concluído.
 2. ~~Promover [`docs/PIBRAS-STANDARD-v0.2.md`](docs/PIBRAS-STANDARD-v0.2.md) via RFC.~~ Concluído: aceito via [PIBRAS-RFC-001](docs/rfcs/accepted-001-v0.2-reconciliation.md) (2026-08-21).
-3. Completar a migração de `Owner` para `Party`/`Ownership` sem remover compatibilidade.
-4. Promover o runner de conformidade para CI.
+3. ~~Adotar licença.~~ Concluído: `Apache-2.0 AND CC-BY-4.0` (2026-08-23).
+4. ~~Promover o runner de conformidade para CI.~~ Concluído: job `conformance` em [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+5. Completar a migração de `Owner` para `Party`/`Ownership` sem remover compatibilidade. **Aberto.**
+6. Cortar um release candidate assinado e publicar os pacotes; os estágios `rc` e `final` não foram alcançados. **Aberto.**
+7. Tornar a implementação de referência uma ferramenta de adoção: comando `pibras validate`, parser CSV RFC 4180, binário executável e correção das lacunas dos crosswalks. **Aberto.**
+8. Ampliar a governança com mantenedores ou aprovadores de organizações distintas e um domínio neutro único para `$id` e API. **Aberto.**

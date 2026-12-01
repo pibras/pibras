@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Negative fixture: PriceDisplay=on_request but a formatted Price is present.
+     The Listing is nested under an extra envelope so a validator that only
+     inspects direct children of the root would miss it. -->
+<Feed>
+  <Listings>
+    <Listing>
+      <ExternalId namespace="pibras" key="property_code">MB18495</ExternalId>
+      <TransactionType>sale</TransactionType>
+      <Title>Cobertura duplex no Itaim</Title>
+      <PriceDisplay>on_request</PriceDisplay>
+      <Price>R$ 17.500.000,00</Price>
+      <AddressDisplay>approximate</AddressDisplay>
+      <Neighborhood>Itaim Bibi</Neighborhood>
+    </Listing>
+  </Listings>
+</Feed>

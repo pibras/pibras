@@ -79,6 +79,26 @@ AVAILABILITY: Final = {
 # them; this is defence in depth.
 UNPUBLISHABLE_STATUS: Final = frozenset({"draft", "off_market", "archived"})
 
+# property_public rounds coordinates to 2 decimal places (~1.1 km). A value with
+# more precision under an `*_approx` name is an exact coordinate in disguise.
+APPROX_COORDINATE_MAX_DECIMALS: Final = 2
+APPROX_COORDINATE_BOUNDS: Final = {
+    "latitude_approx": Decimal(90),
+    "longitude_approx": Decimal(180),
+}
+
+# Characters escaped in serialized JSON-LD so the document can be embedded in
+# an HTML <script type="application/ld+json"> block without breaking out of it
+# (`</script>`) or terminating a JavaScript string (U+2028/U+2029). JSON decoders
+# read the escapes back to the original characters, so the round-trip holds.
+JSON_LD_HTML_ESCAPES: Final = (
+    ("&", "\\u0026"),
+    ("<", "\\u003c"),
+    (">", "\\u003e"),
+    (" ", "\\u2028"),
+    (" ", "\\u2029"),
+)
+
 # BusinessFunction members verified at https://schema.org/BusinessFunction
 BUSINESS_FUNCTION: Final = {
     "sale": [f"{GR}Sell"],
@@ -136,6 +156,35 @@ def validate_input(record: dict[str, Any]) -> None:
     status = record.get("property_status")
     if status in UNPUBLISHABLE_STATUS:
         raise ExportError(f"property_status={status!r} is not publishable")
+    for field, bound in APPROX_COORDINATE_BOUNDS.items():
+        validate_approx_coordinate(field, record.get(field), bound)
+
+
+def validate_approx_coordinate(field: str, value: Any, bound: Decimal) -> None:
+    """Reject coordinates more precise than the governed 2-decimal rounding."""
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ExportError(f"{field} must be a number")
+    # str(float) is the shortest round-tripping repr, so its exponent is the
+    # number of decimals actually carried by the JSON value.
+    decimal = Decimal(str(value))
+    if not decimal.is_finite() or abs(decimal) > bound:
+        raise ExportError(f"{field} is outside [-{bound}, {bound}]")
+    exponent = decimal.as_tuple().exponent
+    if isinstance(exponent, int) and exponent < -APPROX_COORDINATE_MAX_DECIMALS:
+        raise ExportError(
+            f"{field} carries more than {APPROX_COORDINATE_MAX_DECIMALS} decimal places; "
+            "exact coordinates must not be exported under an *_approx name"
+        )
+
+
+def dumps_json_ld(document: dict[str, Any]) -> str:
+    """Serialize JSON-LD safely for embedding inside an HTML script block."""
+    text = json.dumps(document, indent=2, ensure_ascii=False, sort_keys=True)
+    for raw, escaped in JSON_LD_HTML_ESCAPES:
+        text = text.replace(raw, escaped)
+    return text
 
 
 def amenity(name: str, value: Any) -> dict[str, Any]:
@@ -307,7 +356,7 @@ def main() -> int:
         print(f"PASS: round-trip preserved {len(ROUND_TRIP_FIELDS)} declared fields")
         return 0
 
-    json.dump(document, sys.stdout, indent=2, ensure_ascii=False, sort_keys=True)
+    sys.stdout.write(dumps_json_ld(document))
     sys.stdout.write("\n")
     return 0
 

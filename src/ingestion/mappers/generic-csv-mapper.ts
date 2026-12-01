@@ -5,11 +5,20 @@ import type {
   Address,
   Money,
   AuditStamp,
+  PropertyType,
+  TransactionType,
+  PropertyStatus,
 } from "../../../types/mbras.ts";
 import {
   buildUnitDedupeKey,
   buildNormalizedAddressKey,
   buildAreaSignature,
+  formatAddressLine,
+  normalizePostalCode,
+  normalizeUF,
+  normalizeUnitToken,
+  sanitizeString,
+  toOptionalText,
 } from "../../dedupe/normalizer.ts";
 import { RawReceiver } from "../raw-receiver.ts";
 
@@ -19,31 +28,100 @@ export interface MappedEntityBundle {
   raw_receipt: ReturnType<typeof RawReceiver.receive>;
 }
 
+/* ------------------------------------------------------------------ *
+ * Parsing monetário — 100% string/inteiro, sem parseFloat.
+ * ------------------------------------------------------------------ */
+
+const MAX_MONEY_TEXT_LENGTH = 40;
+const MAX_WHOLE_DIGITS = 16;
+const MAX_SAFE_CENTAVOS = BigInt(Number.MAX_SAFE_INTEGER);
+
+function isValidThousandsGrouping(intPart: string, separator: "." | ","): boolean {
+  const groups = intPart.split(separator);
+  if (groups.length === 1) return /^\d+$/.test(groups[0] ?? "");
+  const [first = "", ...rest] = groups;
+  return /^\d{1,3}$/.test(first) && rest.every((group) => /^\d{3}$/.test(group));
+}
+
+/**
+ * Separa parte inteira e fração de um texto numérico só com dígitos, "." e ",".
+ * Regras:
+ * - ambos os separadores: o último é decimal (1–2 dígitos), o outro é milhar;
+ * - um separador repetido: milhar ("1.500.000");
+ * - um separador único com 3 dígitos depois: milhar ("1.500");
+ * - um separador único com 1–2 dígitos depois: decimal ("1500.5", "1500,50").
+ * Qualquer forma ambígua devolve null.
+ */
+function splitDecimalText(compact: string): { whole: string; fraction: string } | null {
+  const lastComma = compact.lastIndexOf(",");
+  const lastDot = compact.lastIndexOf(".");
+
+  if (lastComma >= 0 && lastDot >= 0) {
+    const decimalSep = lastComma > lastDot ? "," : ".";
+    const thousandsSep = decimalSep === "," ? "." : ",";
+    const decimalIndex = Math.max(lastComma, lastDot);
+    const intPart = compact.slice(0, decimalIndex);
+    const fraction = compact.slice(decimalIndex + 1);
+    if (!/^\d{1,2}$/.test(fraction) || intPart.includes(decimalSep)) return null;
+    if (!isValidThousandsGrouping(intPart, thousandsSep)) return null;
+    return { whole: intPart.split(thousandsSep).join(""), fraction };
+  }
+
+  if (lastComma < 0 && lastDot < 0) return { whole: compact, fraction: "" };
+
+  const separator = lastComma >= 0 ? "," : ".";
+  const parts = compact.split(separator);
+  if (parts.length > 2) {
+    return isValidThousandsGrouping(compact, separator) ? { whole: parts.join(""), fraction: "" } : null;
+  }
+  const [intPart = "", tail = ""] = parts;
+  if (/^\d{3}$/.test(tail) && /^\d{1,3}$/.test(intPart)) return { whole: intPart + tail, fraction: "" };
+  if (/^\d{1,2}$/.test(tail) && /^\d*$/.test(intPart)) return { whole: intPart, fraction: tail };
+  return null;
+}
+
+/** Converte texto monetário em centavos inteiros; undefined se inválido. */
+function decimalTextToCentavos(input: string): number | undefined {
+  const compact = input.replace(/R\$|BRL/gi, "").replace(/[\s  ]/g, "");
+  if (!compact || compact.length > MAX_MONEY_TEXT_LENGTH) return undefined;
+  // Sinal, letras ou qualquer outro caractere tornam o valor inválido
+  // ("-0,50", "Consulte, preço", "(1.000,00)").
+  if (!/^[\d.,]+$/.test(compact) || !/\d/.test(compact)) return undefined;
+
+  const parts = splitDecimalText(compact);
+  if (!parts) return undefined;
+
+  const whole = parts.whole.replace(/^0+(?=\d)/, "") || "0";
+  if (whole.length > MAX_WHOLE_DIGITS) return undefined;
+  const cents = BigInt(whole) * 100n + BigInt(parts.fraction.padEnd(2, "0") || "0");
+  if (cents > MAX_SAFE_CENTAVOS) return undefined;
+  return Number(cents);
+}
+
+function numberToCentavos(value: number): number | undefined {
+  if (!Number.isFinite(value) || value < 0) return undefined;
+  if (value > Number.MAX_SAFE_INTEGER / 100) return undefined;
+  // toFixed(2) fixa a representação decimal antes da conversão para inteiro,
+  // evitando o drift de Math.round(value * 100).
+  return decimalTextToCentavos(value.toFixed(2));
+}
+
 /**
  * Converte string ou número monetário brasileiro (BRL) para centavos inteiros.
  * Ex: "R$ 15.000.000,00" -> 1500000000
- * Ex: "15000000" -> 1500000000
+ * Ex: "R$ 1.500.000"     -> 150000000
+ * Ex: "1500000.50"       -> 150000050
+ * Ex: 15000000           -> 1500000000
+ * Negativos, texto não numérico, formas ambíguas e valores acima de
+ * Number.MAX_SAFE_INTEGER centavos devolvem undefined — nunca { amount: NaN }.
  */
 export function parseBRLToCentavos(val?: unknown): Money | undefined {
   if (val == null) return undefined;
-  if (typeof val === "number") {
-    return { amount: Math.round(val * 100), currency: "BRL" };
-  }
-  if (typeof val !== "string") return undefined;
-  const clean = val.replace(/[R$\s]/g, "").trim();
-  if (!clean) return undefined;
-
-  if (clean.includes(",")) {
-    const withoutDots = clean.replace(/\./g, "");
-    const parts = withoutDots.split(",");
-    const intPart = parseInt(parts[0] || "0", 10);
-    const decPart = parseInt((parts[1] || "00").padEnd(2, "0").slice(0, 2), 10);
-    return { amount: intPart * 100 + decPart, currency: "BRL" };
-  }
-
-  const num = parseFloat(clean);
-  if (isNaN(num)) return undefined;
-  return { amount: Math.round(num * 100), currency: "BRL" };
+  let amount: number | undefined;
+  if (typeof val === "number") amount = numberToCentavos(val);
+  else if (typeof val === "string") amount = decimalTextToCentavos(val);
+  if (amount === undefined || !Number.isSafeInteger(amount)) return undefined;
+  return { amount, currency: "BRL" };
 }
 
 /**
@@ -52,7 +130,7 @@ export function parseBRLToCentavos(val?: unknown): Money | undefined {
  */
 export function parseAreaM2(val?: unknown): number | undefined {
   if (val == null) return undefined;
-  if (typeof val === "number") return val;
+  if (typeof val === "number") return Number.isFinite(val) && val >= 0 ? val : undefined;
   if (typeof val !== "string") return undefined;
   // Remove apenas o sufixo de unidade no fim da string. A classe de
   // caracteres anterior apagava todo dígito "2" em qualquer posição,
@@ -68,20 +146,157 @@ export function parseAreaM2(val?: unknown): number | undefined {
     .replace(/\.(?=\d{3}\b)/g, "")
     .replace(",", ".");
   const num = parseFloat(clean);
-  return isNaN(num) ? undefined : num;
+  return Number.isFinite(num) && num >= 0 ? num : undefined;
 }
 
+/**
+ * Lê o primeiro inteiro (com sinal opcional) do valor: "7º" -> 7, "-1" -> -1.
+ */
 export function parseInteger(val?: unknown): number | undefined {
   if (val == null) return undefined;
-  if (typeof val === "number") return Math.round(val);
+  if (typeof val === "number") return Number.isFinite(val) ? Math.round(val) : undefined;
   if (typeof val !== "string") return undefined;
-  const num = parseInt(val.replace(/\D/g, ""), 10);
-  return isNaN(num) ? undefined : num;
+  const match = /-?\d+/.exec(val);
+  if (!match) return undefined;
+  const num = Number(match[0]);
+  return Number.isSafeInteger(num) ? num : undefined;
+}
+
+/** Inteiro não negativo (contagens: quartos, suítes, vagas). */
+export function parseNonNegativeInteger(val?: unknown): number | undefined {
+  const num = parseInteger(val);
+  return num !== undefined && num >= 0 ? num : undefined;
+}
+
+/* ------------------------------------------------------------------ *
+ * Vocabulário compartilhado pelos mappers (tipo, finalidade, status).
+ * Toda comparação é feita após sanitizeString: sem acento, minúsculas.
+ * ------------------------------------------------------------------ */
+
+export interface VocabularyMatch<T> {
+  value: T;
+  /** false quando o valor veio vazio ou não foi reconhecido. */
+  recognized: boolean;
+}
+
+function hasPhrase(text: string, phrase: string): boolean {
+  return ` ${text} `.includes(` ${phrase} `);
+}
+
+const PROPERTY_TYPE_SYNONYMS: ReadonlyArray<readonly [PropertyType, readonly string[]]> = [
+  ["penthouse", ["cobertura", "penthouse"]],
+  ["house_condo", [
+    "casa em condominio", "casa de condominio", "casa condominio",
+    "sobrado em condominio", "sobrado de condominio",
+  ]],
+  ["flat", ["flat", "apart hotel", "aparthotel"]],
+  ["studio", ["studio", "estudio", "kitnet", "kitinete", "quitinete", "kitchenette"]],
+  ["loft", ["loft"]],
+  ["land", ["terreno", "lote", "land", "lot"]],
+  ["farm", ["fazenda", "sitio", "chacara", "rancho", "haras", "farm", "ranch"]],
+  ["warehouse", ["galpao", "deposito", "armazem", "barracao", "warehouse"]],
+  ["hotel", ["hotel", "pousada"]],
+  ["commercial_building", ["predio comercial", "edificio comercial", "commercial building"]],
+  ["whole_building", ["predio", "edificio", "building"]],
+  ["commercial_room", [
+    "sala", "conjunto", "comercial", "loja", "escritorio", "consultorio", "office",
+  ]],
+  ["house", ["casa", "sobrado", "residencia", "house", "townhouse"]],
+  ["apartment", ["apartamento", "apto", "apartment", "duplex", "triplex", "garden"]],
+];
+
+/** Rótulos em português por tipo canônico (títulos e vocabulário de portal). */
+export const PROPERTY_TYPE_LABELS_PT: Readonly<Record<PropertyType, string>> = {
+  apartment: "Apartamento",
+  penthouse: "Cobertura",
+  house: "Casa",
+  house_condo: "Casa de Condomínio",
+  studio: "Studio",
+  loft: "Loft",
+  flat: "Flat",
+  land: "Terreno",
+  farm: "Chácara/Sítio/Fazenda",
+  commercial_room: "Sala Comercial",
+  commercial_building: "Prédio Comercial",
+  warehouse: "Galpão",
+  hotel: "Hotel",
+  whole_building: "Prédio Inteiro",
+  other: "Imóvel",
+};
+
+/**
+ * Classifica o tipo do imóvel. Valor vazio ou não reconhecido devolve
+ * "other" com recognized=false — nunca um "apartment" silencioso.
+ */
+export function classifyPropertyType(val: unknown): VocabularyMatch<PropertyType> {
+  const text = sanitizeString(val);
+  if (!text) return { value: "other", recognized: false };
+  for (const [type, synonyms] of PROPERTY_TYPE_SYNONYMS) {
+    if (synonyms.some((synonym) => hasPhrase(text, synonym))) return { value: type, recognized: true };
+  }
+  return { value: "other", recognized: false };
+}
+
+/**
+ * Classifica a finalidade. "Aluguel por temporada" -> season_rent;
+ * "Venda/Locação" -> sale_rent; "For Rent" -> rent. Desconhecido -> sale.
+ */
+export function classifyTransactionType(val: unknown): VocabularyMatch<TransactionType> {
+  const tokens = sanitizeString(val).split(" ").filter(Boolean);
+  if (tokens.length === 0) return { value: "sale", recognized: false };
+  const isSeason = tokens.some((t) => t === "temporada" || t === "season" || t === "seasonal" || t.startsWith("temporari"));
+  const isRent = tokens.some(
+    (t) => t.startsWith("loca") || t.startsWith("alug") || t === "rent" || t === "rental" || t === "lease" || t === "arrendamento",
+  );
+  const isSale = tokens.some((t) => t.startsWith("vend") || t === "sale" || t === "sell" || t === "compra");
+
+  if (isSeason) return { value: "season_rent", recognized: true };
+  if (isSale && isRent) return { value: "sale_rent", recognized: true };
+  if (isRent) return { value: "rent", recognized: true };
+  if (isSale) return { value: "sale", recognized: true };
+  return { value: "sale", recognized: false };
+}
+
+const PROPERTY_STATUS_SYNONYMS: ReadonlyArray<readonly [PropertyStatus, readonly string[]]> = [
+  ["suspended", ["inativo", "inativa", "desativado", "suspenso", "pausado", "bloqueado", "inactive", "suspended", "paused"]],
+  ["sold", ["vendido", "vendida", "sold"]],
+  ["rented", ["alugado", "alugada", "locado", "locada", "rented", "leased"]],
+  ["reserved", ["reservado", "reservada", "reserved"]],
+  ["under_offer", ["proposta", "negociacao", "under offer"]],
+  ["draft", ["rascunho", "draft"]],
+  ["archived", ["arquivado", "arquivada", "archived", "excluido", "removido"]],
+  ["off_market", ["off market", "offmarket", "fora do mercado"]],
+  ["available", ["ativo", "ativa", "disponivel", "available", "active", "publicado", "livre"]],
+];
+
+/**
+ * Classifica o status comercial. Ausente -> available (recognized=false);
+ * presente mas desconhecido -> draft (recognized=false), para não publicar
+ * um estado que não entendemos.
+ */
+export function classifyPropertyStatus(val: unknown): VocabularyMatch<PropertyStatus> {
+  const text = sanitizeString(val);
+  if (!text) return { value: "available", recognized: false };
+  for (const [status, synonyms] of PROPERTY_STATUS_SYNONYMS) {
+    if (synonyms.some((synonym) => hasPhrase(text, synonym))) return { value: status, recognized: true };
+  }
+  return { value: "draft", recognized: false };
+}
+
+/** Primeiro valor não nulo dentre as chaves informadas. */
+function pick(row: Record<string, unknown>, ...keys: string[]): unknown {
+  for (const key of keys) {
+    const value = row[key];
+    if (value !== undefined && value !== null && value !== "") return value;
+  }
+  return undefined;
 }
 
 export class GenericCSVMapper {
   /**
    * Mapeia uma linha bruta de planilha/CSV para o modelo canônico PIBRAS.
+   * Todas as células são lidas com coerção segura: células numéricas (comuns
+   * em Excel) nunca disparam TypeError.
    */
   public static mapRow(
     rawRow: Record<string, unknown>,
@@ -91,63 +306,82 @@ export class GenericCSVMapper {
       batch_id?: string;
     }
   ): MappedEntityBundle {
+    const row: Record<string, unknown> = rawRow !== null && typeof rawRow === "object" ? rawRow : {};
     const sourceSystem = options?.source_system ?? "csv_import";
     const receipt = RawReceiver.receive({
       source_system: sourceSystem,
-      payload: rawRow,
+      payload: row,
       sync_batch_id: options?.batch_id,
     });
 
     const now = new Date().toISOString();
     const unitId = randomUUID();
     const propertyId = randomUUID();
+    const warnings: string[] = [];
 
-    const street = (rawRow["rua"] ?? rawRow["endereco"] ?? rawRow["logradouro"] ?? rawRow["street"]) as string | undefined;
-    const number = (rawRow["numero"] ?? rawRow["num"] ?? rawRow["number"]) as string | number | undefined;
-    const complement = (rawRow["complemento"] ?? rawRow["compl"] ?? rawRow["complement"]) as string | undefined;
-    const neighborhood = (rawRow["bairro"] ?? rawRow["neighborhood"]) as string | undefined;
-    const city = (rawRow["cidade"] ?? rawRow["city"] ?? "São Paulo") as string;
-    const state = ((rawRow["estado"] ?? rawRow["uf"] ?? rawRow["state"] ?? "SP") as string).toUpperCase().slice(0, 2);
-    const cep = (rawRow["cep"] ?? rawRow["postal_code"]) as string | undefined;
+    const street = toOptionalText(pick(row, "rua", "endereco", "logradouro", "street"));
+    const number = toOptionalText(pick(row, "numero", "num", "number"));
+    const complement = toOptionalText(pick(row, "complemento", "compl", "complement"));
+    const neighborhood = toOptionalText(pick(row, "bairro", "neighborhood"));
+    const city = toOptionalText(pick(row, "cidade", "city"));
+    const rawState = pick(row, "estado", "uf", "state");
+    const state = normalizeUF(rawState);
+    if (rawState !== undefined && state === null) warnings.push("state_unrecognized");
+    const cep = normalizePostalCode(pick(row, "cep", "postal_code")) || null;
 
     const address: Address = {
-      street: street ?? null,
-      number: number != null ? String(number) : null,
-      complement: complement ?? null,
+      street,
+      number,
+      complement,
       neighborhood_id: null,
-      neighborhood_raw: neighborhood ?? null,
-      city: city ?? null,
-      state: state ?? null,
-      postal_code: cep ?? null,
+      neighborhood_raw: neighborhood,
+      city,
+      state,
+      postal_code: cep,
       country: "BR",
       latitude: null,
       longitude: null,
-      formatted: `${street || ""}, ${number || "s/n"} - ${neighborhood || ""}, ${city || ""}/${state || ""}`.trim(),
+      formatted: formatAddressLine({ street, number, neighborhood, city, state }),
     };
 
-    const matricula = (rawRow["matricula"] ?? rawRow["numero_matricula"]) as string | undefined;
-    const tower = (rawRow["torre"] ?? rawRow["bloco"] ?? rawRow["tower"]) as string | undefined;
-    const unitNum = (rawRow["unidade"] ?? rawRow["apartamento"] ?? rawRow["apto"] ?? rawRow["unit_number"]) as string | number | undefined;
-    const floor = parseInteger(rawRow["andar"] ?? rawRow["floor"]);
+    const matricula = toOptionalText(pick(row, "matricula", "numero_matricula"));
+    const registryOffice = pick(row, "cartorio", "registro_imoveis", "cartorio_ri", "ri", "oficio");
+    const tower = toOptionalText(pick(row, "torre", "bloco", "tower"));
+    const rawUnit = pick(row, "unidade", "apartamento", "apto", "unit_number");
+    const unitNumber = normalizeUnitToken(rawUnit)?.toUpperCase() ?? null;
+    const floor = parseInteger(pick(row, "andar", "floor"));
 
-    const usableArea = parseAreaM2(rawRow["area_util"] ?? rawRow["area_privativa"] ?? rawRow["metragem"] ?? rawRow["usable_area"]);
-    const totalArea = parseAreaM2(rawRow["area_total"] ?? rawRow["total_area"]);
-    const bedrooms = parseInteger(rawRow["dormitorios"] ?? rawRow["quartos"] ?? rawRow["bedrooms"]);
-    const suites = parseInteger(rawRow["suites"]);
-    const bathrooms = parseInteger(rawRow["banheiros"] ?? rawRow["bathrooms"]);
-    const parking = parseInteger(rawRow["vagas"] ?? rawRow["garagens"] ?? rawRow["parking_spaces"]);
+    const usableArea = parseAreaM2(pick(row, "area_util", "area_privativa", "metragem", "usable_area"));
+    const totalArea = parseAreaM2(pick(row, "area_total", "total_area"));
+    const bedrooms = parseNonNegativeInteger(pick(row, "dormitorios", "quartos", "bedrooms"));
+    const suites = parseNonNegativeInteger(pick(row, "suites"));
+    const bathrooms = parseNonNegativeInteger(pick(row, "banheiros", "bathrooms"));
+    const parking = parseNonNegativeInteger(pick(row, "vagas", "garagens", "parking_spaces"));
 
-    const condoFee = parseBRLToCentavos(rawRow["condominio"] ?? rawRow["valor_condominio"]);
-    const iptuAnnual = parseBRLToCentavos(rawRow["iptu"] ?? rawRow["iptu_anual"]);
-    const askingPrice = parseBRLToCentavos(rawRow["valor"] ?? rawRow["preco_venda"] ?? rawRow["preco"] ?? rawRow["asking_price"]);
+    const condoFee = parseBRLToCentavos(pick(row, "condominio", "valor_condominio"));
+    const iptuAnnual = parseBRLToCentavos(pick(row, "iptu", "iptu_anual"));
+    const rawPrice = pick(row, "valor", "preco_venda", "preco", "asking_price");
+    const askingPrice = parseBRLToCentavos(rawPrice);
+    if (rawPrice !== undefined && askingPrice === undefined) warnings.push("asking_price_unparseable");
+    const rentPrice = parseBRLToCentavos(pick(row, "aluguel", "valor_locacao", "preco_locacao", "rent_price"));
+
+    const propertyType = classifyPropertyType(pick(row, "tipo", "tipo_imovel", "property_type"));
+    if (!propertyType.recognized) warnings.push("property_type_unrecognized");
+    const transaction = classifyTransactionType(pick(row, "finalidade", "transacao", "transaction_type"));
+    const rawStatus = pick(row, "status", "situacao");
+    const status = classifyPropertyStatus(rawStatus);
+    // Importações de planilha entram como rascunho, salvo status explícito
+    // e reconhecido (ex.: "Vendido") que precisa ser preservado.
+    const propertyStatus: PropertyStatus = rawStatus !== undefined && status.recognized ? status.value : "draft";
 
     const addrKey = buildNormalizedAddressKey(address);
     const dedupeKey = buildUnitDedupeKey({
-      matricula: matricula ?? null,
+      matricula,
+      registry_office: registryOffice,
       address,
-      tower: tower ?? null,
+      tower,
       floor: floor ?? null,
-      unit_number: unitNum != null ? String(unitNum) : null,
+      unit_number: unitNumber,
     });
     const areaSig = buildAreaSignature({
       usable_area_m2: usableArea ?? null,
@@ -164,22 +398,23 @@ export class GenericCSVMapper {
       version: 1,
       record_state: "draft",
       completeness_score: usableArea && askingPrice && neighborhood ? 85 : 50,
+      ...(warnings.length > 0 ? { data_quality: { missing_fields: [], warnings } } : {}),
     };
 
     const unit: Unit = {
       id: unitId,
       building_id: null,
-      matricula: matricula ?? null,
+      matricula,
       dedupe_key: dedupeKey,
       normalized_address_key: addrKey,
       area_signature: areaSig,
       duplicate_of_unit_id: null,
       dedupe_confidence: null,
       dedupe_review_state: "unreviewed",
-      property_type: "apartment",
+      property_type: propertyType.value,
       address,
-      unit_number: unitNum != null ? String(unitNum) : null,
-      tower: tower ?? null,
+      unit_number: unitNumber,
+      tower,
       floor: floor ?? null,
       usable_area_m2: usableArea ?? null,
       total_area_m2: totalArea ?? null,
@@ -195,22 +430,27 @@ export class GenericCSVMapper {
       audit,
     };
 
+    const place = neighborhood || city;
+    const defaultHeadline = place
+      ? `${PROPERTY_TYPE_LABELS_PT[propertyType.value]} em ${place}`
+      : PROPERTY_TYPE_LABELS_PT[propertyType.value];
+
     const property: Property = {
       id: propertyId,
       code: null,
       external_ids: [],
       unit_id: unitId,
       building_id: null,
-      transaction_type: "sale",
-      property_status: "draft",
+      transaction_type: transaction.value,
+      property_status: propertyStatus,
       availability: "available",
       asking_price: askingPrice,
-      rent_price: undefined,
+      rent_price: rentPrice,
       min_accepted_price: undefined,
       exclusive: false,
       exclusivity_until: null,
-      headline: (rawRow["titulo"] ?? rawRow["headline"] ?? `Apartamento no ${neighborhood || city}`) as string,
-      summary: (rawRow["descricao"] ?? rawRow["summary"] ?? rawRow["description"]) as string ?? null,
+      headline: toOptionalText(pick(row, "titulo", "headline")) ?? defaultHeadline,
+      summary: toOptionalText(pick(row, "descricao", "summary", "description")),
       primary_broker_id: null,
       published: false,
       last_price_change_at: null,

@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # QA for Todo 2: Lock Python and TypeScript toolchains and canonical commands.
 # Usage: scripts/qa/task-2.sh --report .omo/evidence/task-2-manifest.json
+#
+# Shell checks run with `bash -c` (never a login shell), so the user's
+# profile cannot change PATH or tool versions under test. Set
+# PIBRAS_QA_OFFLINE=1 to skip the registry lookups that need network access
+# (they are reported as SKIP, not PASS).
 set -euo pipefail
 
 REPORT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --report) REPORT="$2"; shift 2 ;;
+    --report)
+      [[ $# -ge 2 ]] || { echo "--report needs a value" >&2; exit 2; }
+      REPORT="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -46,28 +53,50 @@ run_ok() {
 run_shell_ok() {
   local name="$1"
   local command="$2"
-  run_ok "$name" bash -lc "$command"
+  run_ok "$name" bash -c "$command"
 }
 
 run_shell_fails() {
   local name="$1"
   local command="$2"
   local log="$EVIDENCE_DIR/task-2-$name.log"
-  printf '$ bash -lc %q\n' "$command" > "$log"
+  printf '$ bash -c %q\n' "$command" > "$log"
   printf '%s\t%s\n' "$name" "$command" >> "$COMMANDS_LOG"
-  if bash -lc "$command" >> "$log" 2>&1; then
+  if bash -c "$command" >> "$log" 2>&1; then
     record_failure "$name"
   else
     echo "PASS  $name"
   fi
 }
 
-run_ok "npm-view-typescript" npm view typescript@7.0.2 version
-run_ok "npm-view-zod" npm view zod@4.4.3 version
-run_shell_ok "uv-version" "test \"\$(uv --version)\" = \"uv 0.9.7 (0adb44480 2025-10-30)\""
-run_shell_ok "python-version" "test \"\$(uv run python -c 'import sys; print(\".\".join(map(str, sys.version_info[:3])))')\" = \"3.13.9\""
-run_shell_ok "node-version" "test \"\$(node --version)\" = \"v22.22.3\""
-run_shell_ok "npm-version" "test \"\$(npm --version)\" = \"10.9.8\""
+# output_is <expected> <command...>: exact match of the command's stdout.
+output_is() {
+  local expected="$1" actual
+  shift
+  actual="$("$@")" || return 1
+  echo "got: $actual"
+  [[ "$actual" == "$expected" ]]
+}
+
+# uv prints "uv X.Y.Z (<build> <date>)"; only the version is pinned.
+uv_version_is() {
+  local actual
+  actual="$(uv --version)" || return 1
+  echo "got: $actual"
+  [[ "$actual" == "uv $1" || "$actual" == "uv $1 "* ]]
+}
+
+if [[ "${PIBRAS_QA_OFFLINE:-0}" == "1" ]]; then
+  echo "SKIP  npm-view-typescript (PIBRAS_QA_OFFLINE=1)"
+  echo "SKIP  npm-view-zod (PIBRAS_QA_OFFLINE=1)"
+else
+  run_ok "npm-view-typescript" npm view typescript@7.0.2 version
+  run_ok "npm-view-zod" npm view zod@4.4.3 version
+fi
+run_ok "uv-version" uv_version_is "0.9.7"
+run_ok "python-version" output_is "3.13.9" uv run python -c 'import platform; print(platform.python_version())'
+run_ok "node-version" output_is "v22.22.3" node --version
+run_ok "npm-version" output_is "10.9.8" npm --version
 run_ok "uv-lock-check" uv lock --check
 run_ok "uv-sync-frozen" uv sync --frozen
 run_ok "npm-ci" npm ci
@@ -84,7 +113,7 @@ run_ok "detect-secrets-version" uv run detect-secrets --version
 run_ok "openapi-spec-validator-version" uv run openapi-spec-validator --version
 run_ok "shellcheck-task-2" uv run shellcheck scripts/qa/task-2.sh
 
-run_shell_ok "readme-assertion" 'grep -F "uv sync --frozen" README.md && grep -F "npm ci" README.md && grep -F "npm run typecheck" README.md && grep -F "npm run test:types" README.md && grep -F "scripts/qa/task-2.sh --report .omo/evidence/task-2-manifest.json" README.md'
+run_shell_ok "readme-assertion" 'grep -F "uv sync --frozen" README.md && grep -F "npm ci" README.md && grep -F "npm run typecheck" README.md && grep -F "npm run test:types" README.md && grep -F "CONTRIBUTING.md" README.md'
 
 TMP="$(mktemp -d)"
 cleanup() {

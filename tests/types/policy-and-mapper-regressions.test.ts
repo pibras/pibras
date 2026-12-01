@@ -97,6 +97,57 @@ test("projectForChannel blocks needs_approval as unpublishable", () => {
   assert.equal(result, null, "needs_approval must not be emitted without approval");
 });
 
+/* ------------------------------------------------------------------ *
+ * E3-01: an allow rule with `fields: []` returned the whole entity,
+ * leaking owner links and the minimum accepted price to portals.
+ * ------------------------------------------------------------------ */
+
+test("projectForChannel keeps the sensitive floor when the allow rule declares no fields", () => {
+  const result = ExposurePolicyEvaluator.projectForChannel({
+    property: {
+      id: "3f2504e0-4f89-41d3-9a0c-0305e82c3304",
+      headline: "Cobertura",
+      min_accepted_price: { amount: 1_000_000, currency: "BRL" },
+      owners: [{ owner_id: "3f2504e0-4f89-41d3-9a0c-0305e82c3305", is_primary: true }],
+    } as never,
+    unit: null,
+    media_assets: [],
+    policy: policy({
+      exposure_level: "public",
+      rules: [{ priority: 0, effect: "allow", actions: ["publish"], fields: [], roles: [], conditions: {}, reason_code: null }],
+    }),
+    context: { action: "publish", channel_type: "portal", caller_role: "public" },
+  });
+
+  assert.ok(result !== null);
+  assert.equal(result.property.headline, "Cobertura");
+  assert.ok(!("min_accepted_price" in result.property), "min_accepted_price must never reach a portal");
+  assert.ok(!("owners" in result.property), "owner links must never reach a portal");
+});
+
+/* ------------------------------------------------------------------ *
+ * E3-02: the approval gate only covered website/portal/paid_ad, so a
+ * confidential listing could leave through landing_page unapproved.
+ * ------------------------------------------------------------------ */
+
+test("projectForChannel gates confidential listings on landing_page without approval", () => {
+  const result = ExposurePolicyEvaluator.projectForChannel({
+    property: { id: "3f2504e0-4f89-41d3-9a0c-0305e82c3306", headline: "Cobertura" } as never,
+    unit: null,
+    media_assets: [],
+    policy: policy({
+      exposure_level: "confidential",
+      allowed_channels: ["landing_page"],
+      rules: [{ priority: 0, effect: "allow", actions: ["publish"], fields: [], roles: [], conditions: {}, reason_code: null }],
+    }),
+    context: { action: "publish", channel_type: "landing_page", caller_role: "public" },
+  });
+
+  assert.equal(result?.evaluation.decision, "deny");
+  assert.equal(result?.evaluation.reason_code, "approval_record_missing");
+  assert.deepEqual(result?.property, {});
+});
+
 test("projectForChannel blocks when the action requires prior approval", () => {
   const result = ExposurePolicyEvaluator.projectForChannel({
     property: { id: "3f2504e0-4f89-41d3-9a0c-0305e82c3303" } as never,
@@ -229,6 +280,20 @@ test("authorize accepts the configured bearer token", () => {
   try {
     const result = authorize({ headers: { authorization: "Bearer correct-token-value" } } as never);
     assert.equal(result.ok, true);
+  } finally {
+    if (previous === undefined) delete process.env["PIBRAS_API_TOKEN"];
+    else process.env["PIBRAS_API_TOKEN"] = previous;
+  }
+});
+
+test("authorize rejects, without throwing, a multibyte token of equal UTF-16 length", () => {
+  const previous = process.env["PIBRAS_API_TOKEN"];
+  process.env["PIBRAS_API_TOKEN"] = "çorrect-token";
+  try {
+    // Same UTF-16 length, different UTF-8 byte length: timingSafeEqual used to throw RangeError.
+    const result = authorize({ headers: { authorization: "Bearer correct-token" } } as never);
+    assert.equal(result.ok, false);
+    assert.equal(result.ok === false && result.status, 403);
   } finally {
     if (previous === undefined) delete process.env["PIBRAS_API_TOKEN"];
     else process.env["PIBRAS_API_TOKEN"] = previous;

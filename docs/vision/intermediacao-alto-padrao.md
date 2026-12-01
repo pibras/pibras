@@ -9,11 +9,11 @@
 | Efeito normativo | Nenhum |
 | Canônico | Não |
 | Versão do documento | 0.1-draft |
-| Base PIBRAS | Baseline v0.1.0; capacidades v0.2 identificadas por status |
-| Data | 2026-08-20 |
+| Base PIBRAS | PIBRAS v0.2, normativo e aceito via [PIBRAS-RFC-001](../rfcs/accepted-001-v0.2-reconciliation.md) em 2026-08-21. A baseline técnica v0.1.0 é mantida como compatibilidade. Capacidades citadas aqui seguem o status da [matriz](../profiles/high-end-brokerage-implementation-matrix.md). |
+| Data | 2026-08-20 (metadados revisados em 2026-12-01) |
 | Editores | A designar |
 | Revisores | Nenhum registrado |
-| Licença | Pendente de aprovação jurídica |
+| Licença | CC BY 4.0 (texto de documentação), conforme a licença dual do projeto (`Apache-2.0 AND CC-BY-4.0`) adotada em 2026-08-23. Ver [`licenses/APPLICABILITY.md`](../../licenses/APPLICABILITY.md). |
 
 ## 1. Status e modo de leitura
 

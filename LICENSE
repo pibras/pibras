@@ -1,3 +1,5 @@
+Copyright (c) 2026 PIBRAS Maintainers / IBVI
+
 PIBRAS is dual-licensed (adopted 2026-08-23, legal gate in
 governance/release-policy.yaml):
 
@@ -6,6 +8,29 @@ governance/release-policy.yaml):
 - Documentation and specification text:
   Creative Commons Attribution 4.0 International (CC BY 4.0) — see
   LICENSE-DOCS.
+
+Licensor. The licensor for both licences is "PIBRAS Maintainers / IBVI"
+(the PIBRAS maintainers listed in MAINTAINERS.md, with IBVI as the initial
+technical sponsor). Contributors retain copyright in their own contributions
+and license them under the terms below.
+
+Attribution (CC BY 4.0). When reusing documentation or specification text,
+credit it as:
+
+  "PIBRAS Standard" by PIBRAS Maintainers / IBVI,
+  https://github.com/pibras/pibras, licensed under CC BY 4.0
+  (https://creativecommons.org/licenses/by/4.0/). Indicate if changes
+  were made.
+
+Contributions. Contributions are accepted under the same licence that
+applies to the path they modify (inbound = outbound): Apache-2.0 for
+technical artifacts (Apache-2.0 section 5) and CC BY 4.0 for documentation.
+Every commit must carry a Developer Certificate of Origin 1.1 sign-off
+(Signed-off-by). See CONTRIBUTING.md.
+
+Patents. Apache-2.0 section 3 grants a patent licence for code
+contributions. CC BY 4.0 grants no patent rights. A patent policy for the
+normative specification text is not yet defined; see GOVERNANCE.md.
 
 The per-path applicability map is licenses/APPLICABILITY.md. Provenance
 (source URLs, retrieval timestamps, SHA-256) for both licence texts is

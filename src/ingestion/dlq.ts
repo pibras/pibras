@@ -13,6 +13,30 @@ export type DLQErrorCode =
 
 export type QuarantineStatus = "quarantined" | "retrying" | "resolved" | "dropped";
 
+/**
+ * Códigos que não se resolvem repetindo o mesmo payload: exigem correção de
+ * dados, de mapeamento ou de credencial. Por padrão não têm retry automático.
+ */
+export const PERMANENT_DLQ_ERROR_CODES: ReadonlySet<DLQErrorCode> = new Set<DLQErrorCode>([
+  "SCHEMA_VALIDATION_ERROR",
+  "MAPPING_ERROR",
+  "CORRUPT_PAYLOAD",
+  "UNAUTHORIZED",
+  "DUPLICATE_DROP",
+]);
+
+export function isPermanentDLQError(code: DLQErrorCode): boolean {
+  return PERMANENT_DLQ_ERROR_CODES.has(code);
+}
+
+/** Transição inválida da máquina de estados da DLQ (ex.: reabrir registro terminal). */
+export class DLQTransitionError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = "DLQTransitionError";
+  }
+}
+
 export interface DeadLetterRecord {
   id: string;
   source_system: SourceSystem;
@@ -40,20 +64,69 @@ export interface DLQEnqueueInput {
   raw_payload: Record<string, unknown> | Array<Record<string, unknown>> | string;
   error_code: DLQErrorCode;
   error: Error | string;
+  /**
+   * Tentativas automáticas. Omitido: 5 para erros transitórios e 0 para
+   * códigos permanentes. Um valor explícito prevalece (ex.: reprocessar um
+   * lote após corrigir o mapper).
+   */
   max_retries?: number | undefined;
+}
+
+export interface BackoffOptions {
+  /** Teto do atraso em segundos (padrão: 24h). */
+  maxSeconds?: number | undefined;
+  /** Fração de jitter aleatório subtraída do atraso (0–1). Padrão 0 (determinístico). */
+  jitterRatio?: number | undefined;
+  /** Relógio injetável para testes. */
+  now?: Date | undefined;
+}
+
+const MAX_ERROR_MESSAGE_LENGTH = 2000;
+
+function describeError(error: unknown): string {
+  let message: string;
+  if (typeof error === "string") message = error;
+  else if (error instanceof Error) message = error.message;
+  else message = String(error);
+  const trimmed = message.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, MAX_ERROR_MESSAGE_LENGTH) : "(empty error message)";
+}
+
+function errorStack(error: unknown): string | null {
+  return error instanceof Error && typeof error.stack === "string" ? error.stack : null;
 }
 
 export class DeadLetterQueue {
   private static readonly DEFAULT_MAX_RETRIES = 5;
   private static readonly BASE_BACKOFF_SECONDS = 30;
+  /** Teto do backoff: 24 horas. */
+  public static readonly MAX_BACKOFF_SECONDS = 24 * 60 * 60;
 
   /**
-   * Calcula o próximo instante de retry usando backoff exponencial: base * 2^(retry_count)
+   * Calcula o próximo instante de retry usando backoff exponencial
+   * base * 2^(retry_count), limitado a MAX_BACKOFF_SECONDS. O teto impede
+   * Date inválido (e RangeError em toISOString) para contagens altas.
    */
-  public static calculateNextRetry(retryCount: number, baseSeconds = DeadLetterQueue.BASE_BACKOFF_SECONDS): string {
-    const delaySeconds = baseSeconds * Math.pow(2, retryCount);
-    const nextDate = new Date(Date.now() + delaySeconds * 1000);
-    return nextDate.toISOString();
+  public static calculateNextRetry(
+    retryCount: number,
+    baseSeconds = DeadLetterQueue.BASE_BACKOFF_SECONDS,
+    options: BackoffOptions = {},
+  ): string {
+    const count = Number.isFinite(retryCount) && retryCount > 0 ? Math.floor(retryCount) : 0;
+    const base = Number.isFinite(baseSeconds) && baseSeconds > 0 ? baseSeconds : DeadLetterQueue.BASE_BACKOFF_SECONDS;
+    const maxSeconds =
+      options.maxSeconds !== undefined && Number.isFinite(options.maxSeconds) && options.maxSeconds > 0
+        ? options.maxSeconds
+        : DeadLetterQueue.MAX_BACKOFF_SECONDS;
+    let delaySeconds = Math.min(base * 2 ** Math.min(count, 32), maxSeconds);
+
+    const jitter = options.jitterRatio ?? 0;
+    if (Number.isFinite(jitter) && jitter > 0) {
+      delaySeconds -= delaySeconds * Math.min(jitter, 1) * Math.random();
+    }
+
+    const nowMs = options.now?.getTime() ?? Date.now();
+    return new Date(nowMs + delaySeconds * 1000).toISOString();
   }
 
   /**
@@ -62,9 +135,11 @@ export class DeadLetterQueue {
   public static enqueue(input: DLQEnqueueInput): DeadLetterRecord {
     const now = new Date().toISOString();
     const id = randomUUID();
-    const maxRetries = input.max_retries ?? DeadLetterQueue.DEFAULT_MAX_RETRIES;
-    const errorMessage = typeof input.error === "string" ? input.error : input.error.message;
-    const errorStack = typeof input.error === "object" && input.error.stack ? input.error.stack : null;
+    const requested = input.max_retries;
+    const maxRetries =
+      requested !== undefined && Number.isSafeInteger(requested) && requested >= 0
+        ? requested
+        : isPermanentDLQError(input.error_code) ? 0 : DeadLetterQueue.DEFAULT_MAX_RETRIES;
 
     const nextRetryAt = maxRetries > 0 ? DeadLetterQueue.calculateNextRetry(0) : null;
 
@@ -75,8 +150,8 @@ export class DeadLetterQueue {
       sync_batch_id: input.sync_batch_id ?? null,
       raw_payload: input.raw_payload,
       error_code: input.error_code,
-      error_message: errorMessage,
-      error_stack: errorStack,
+      error_message: describeError(input.error),
+      error_stack: errorStack(input.error),
       retry_count: 0,
       max_retries: maxRetries,
       next_retry_at: nextRetryAt,
@@ -91,22 +166,35 @@ export class DeadLetterQueue {
 
   /**
    * Processa uma tentativa de retry: incrementa contador ou marca como dropped se exceder max_retries.
+   *
+   * - `newError` null/undefined significa sucesso; qualquer outro valor —
+   *   inclusive string vazia — é falha.
+   * - Registros terminais (resolved/dropped) não reabrem: lança DLQTransitionError.
+   * - Falha com `error_code` permanente encerra o registro como dropped.
    */
   public static recordRetryAttempt(
     record: DeadLetterRecord,
-    newError?: Error | string | null
+    newError?: Error | string | null,
+    options?: { error_code?: DLQErrorCode | undefined },
   ): DeadLetterRecord {
+    if (record.status === "resolved" || record.status === "dropped") {
+      throw new DLQTransitionError(`DLQ record ${record.id} is terminal (${record.status}) and cannot be retried`);
+    }
+
     const now = new Date().toISOString();
     const nextCount = record.retry_count + 1;
 
-    if (newError) {
-      const errorMessage = typeof newError === "string" ? newError : newError.message;
-      const isExhausted = nextCount >= record.max_retries;
+    if (newError !== undefined && newError !== null) {
+      const errorCode = options?.error_code ?? record.error_code;
+      const permanent = options?.error_code !== undefined && isPermanentDLQError(options.error_code);
+      const isExhausted = permanent || nextCount >= record.max_retries;
 
       return {
         ...record,
         retry_count: nextCount,
-        error_message: errorMessage,
+        error_code: errorCode,
+        error_message: describeError(newError),
+        error_stack: errorStack(newError),
         next_retry_at: isExhausted ? null : DeadLetterQueue.calculateNextRetry(nextCount),
         status: isExhausted ? "dropped" : "retrying",
         updated_at: now,

@@ -2,9 +2,9 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://pibras.ibvi.ai/schema/mbras.schema.json",
   "title": "Padrão PIBRAS de Dados Imobiliários",
-  "description": "Modelo canônico do padrão PIBRAS. Consuma entidades via $ref, ex.: mbras.schema.json#/$defs/Property. Versão 0.1.0.",
-  "version": "0.1.0",
-  "$comment": "Dinheiro: amount em centavos (inteiro). Datas/instantes: ISO 8601 UTC. Áreas em m². Coordenadas WGS84.",
+  "description": "Modelo canônico do padrão PIBRAS. Consuma entidades via $ref, ex.: mbras.schema.json#/$defs/Property. Versão 0.2.0.",
+  "version": "0.2.0",
+  "$comment": "Dinheiro: amount em centavos (inteiro >= 0, dentro do intervalo seguro de inteiros JSON). Datas/instantes: ISO 8601 UTC. Áreas em m². Coordenadas WGS84. Paridade com types/mbras.ts e db/schema.sql verificada por scripts/check_deep_contract_parity.py.",
 
   "$defs": {
 
@@ -157,12 +157,14 @@
       "enum": ["insert","update","delete"]
     },
     "LegalBasisType": { "type": "string", "enum": ["consent","legal_obligation","public_policy","research","contract","judicial_exercise","life_protection","health_protection","legitimate_interest","credit_protection"] },
-    "AssessmentStatus": { "type": "string", "enum": ["draft","approved","rejected","expired"] },
+    "AssessmentStatus": { "type": "string", "enum": ["draft","approved","rejected","expired","revoked"] },
     "PartnerRole": { "type": "string", "enum": ["operator","independent_controller","joint_controller"] },
     "AllowlistStatus": { "type": "string", "enum": ["draft","active","suspended","retired"] },
+    "AllowlistTransformation": { "type": "string", "enum": ["none","mask","tokenize","truncate","aggregate"] },
     "SharingEventStatus": { "type": "string", "enum": ["authorized","delivered","failed","blocked"] },
-    "DSARPropagationStatus": { "type": "string", "enum": ["pending","sent","acknowledged","fulfilled","failed"] },
-    "AutomatedDecisionOutcome": { "type": "string", "enum": ["approved","denied","routed","flagged","no_effect"] },
+    "SharingDirection": { "type": "string", "enum": ["hub_to_spoke","spoke_to_hub"] },
+    "DSARPropagationStatus": { "type": "string", "enum": ["pending","sent","acknowledged","fulfilled","failed","not_applicable"] },
+    "AutomatedDecisionOutcome": { "type": "string", "enum": ["approved","denied","ranked","routed","flagged","no_effect","other"] },
     "AutomatedReviewStatus": { "type": "string", "enum": ["not_requested","requested","under_review","completed"] },
     "LegacyQualificationStatus": { "type": "string", "enum": ["draft","reviewing","approved","rejected","quarantined","imported"] },
 
@@ -171,7 +173,7 @@
       "additionalProperties": false,
       "required": ["amount","currency"],
       "properties": {
-        "amount": { "type": "integer", "description": "Valor em centavos da moeda (ex.: R$ 17.500.000,00 = 1750000000)" },
+        "amount": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "Valor em centavos da moeda (ex.: R$ 17.500.000,00 = 1750000000). Nunca negativo; teto = maior inteiro seguro (2^53 - 1) para não perder precisão em consumidores JSON/JS." },
         "currency": { "$ref": "#/$defs/Currency" }
       }
     },
@@ -477,13 +479,13 @@
         "name": { "type": "string" },
         "legal_name": { "type": ["string","null"] },
         "tax_id": { "type": ["string","null"], "description": "CPF/CNPJ — altamente confidencial", "x-pii": true, "x-sensitivity": "high" },
-        "email": { "type": ["string","null"], "format": "email" },
-        "phone": { "type": ["string","null"] },
-        "whatsapp": { "type": ["string","null"] },
-        "address": { "$ref": "#/$defs/Address" },
+        "email": { "type": ["string","null"], "format": "email", "x-pii": true, "x-sensitivity": "medium" },
+        "phone": { "type": ["string","null"], "x-pii": true, "x-sensitivity": "medium" },
+        "whatsapp": { "type": ["string","null"], "x-pii": true, "x-sensitivity": "medium" },
+        "address": { "$ref": "#/$defs/Address", "x-pii": true, "x-sensitivity": "high" },
         "preferred_contact": { "type": ["string","null"] },
         "marketing_consent": { "type": "boolean", "default": false },
-        "notes": { "type": ["string","null"] },
+        "notes": { "type": ["string","null"], "x-pii": true, "x-sensitivity": "medium", "description": "Texto livre sobre o titular; tratar como dado pessoal." },
         "provenance": { "$ref": "#/$defs/Provenance" },
         "audit": { "$ref": "#/$defs/AuditStamp" }
       }
@@ -500,10 +502,13 @@
         "name": { "type": "string" },
         "legal_name": { "type": ["string","null"] },
         "tax_id": { "type": ["string","null"], "x-pii": true, "x-sensitivity": "high" },
-        "email": { "type": ["string","null"], "format": "email" },
-        "phone": { "type": ["string","null"] },
-        "whatsapp": { "type": ["string","null"] },
-        "address": { "$ref": "#/$defs/Address" },
+        "email": { "type": ["string","null"], "format": "email", "x-pii": true, "x-sensitivity": "medium" },
+        "phone": { "type": ["string","null"], "x-pii": true, "x-sensitivity": "medium" },
+        "whatsapp": { "type": ["string","null"], "x-pii": true, "x-sensitivity": "medium" },
+        "address": { "$ref": "#/$defs/Address", "x-pii": true, "x-sensitivity": "high" },
+        "preferred_contact": { "type": ["string","null"], "description": "Canal preferido de contato (migrado de Owner.preferred_contact)." },
+        "marketing_consent": { "type": "boolean", "default": false, "description": "Consentimento para marketing (migrado de Owner.marketing_consent; ausência = sem consentimento)." },
+        "notes": { "type": ["string","null"], "x-pii": true, "x-sensitivity": "medium", "description": "Texto livre sobre o titular (migrado de Owner.notes); tratar como dado pessoal." },
         "legal_basis": { "type": ["string","null"] },
         "processing_purpose": { "type": ["string","null"] },
         "retention_policy_id": { "type": ["string","null"], "format": "uuid", "description": "FK -> RetentionPolicy.id" },
@@ -517,6 +522,11 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["id","party_id","provenance","audit"],
+      "$comment": "XOR: a titularidade recai sobre a unidade física (unit_id) OU sobre o ciclo comercial (property_id), nunca ambos nem nenhum. Espelha CHECK (num_nonnulls(unit_id, property_id) = 1) em db/schema.sql.",
+      "oneOf": [
+        { "required": ["unit_id"], "properties": { "unit_id": { "type": "string" } } },
+        { "required": ["property_id"], "properties": { "property_id": { "type": "string" } } }
+      ],
       "properties": {
         "id": { "type": "string", "format": "uuid" },
         "party_id": { "type": "string", "format": "uuid" },
@@ -567,12 +577,20 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["id","scope","media_type","media_role","url","provenance","audit"],
+      "$comment": "Cada escopo exige o próprio vínculo (espelha o CHECK de media_asset em db/schema.sql).",
+      "allOf": [
+        { "if": { "required": ["scope"], "properties": { "scope": { "const": "building" } } }, "then": { "required": ["building_id"], "properties": { "building_id": { "type": "string" } } } },
+        { "if": { "required": ["scope"], "properties": { "scope": { "const": "unit" } } }, "then": { "required": ["unit_id"], "properties": { "unit_id": { "type": "string" } } } },
+        { "if": { "required": ["scope"], "properties": { "scope": { "const": "property" } } }, "then": { "required": ["property_id"], "properties": { "property_id": { "type": "string" } } } },
+        { "if": { "required": ["scope"], "properties": { "scope": { "const": "listing" } } }, "then": { "required": ["listing_id"], "properties": { "listing_id": { "type": "string" } } } }
+      ],
       "properties": {
         "id": { "type": "string", "format": "uuid" },
         "scope": { "type": "string", "enum": ["building","unit","property","listing"] },
         "building_id": { "type": ["string","null"], "format": "uuid" },
         "unit_id": { "type": ["string","null"], "format": "uuid" },
         "property_id": { "type": ["string","null"], "format": "uuid" },
+        "listing_id": { "type": ["string","null"], "format": "uuid", "description": "Obrigatório quando scope = listing (mídia específica do anúncio)." },
         "media_type": { "$ref": "#/$defs/MediaType" },
         "media_role": { "$ref": "#/$defs/MediaRole" },
         "url": { "type": "string", "format": "uri" },
@@ -674,6 +692,10 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["id","tenant_id","request_type","status","requested_at","due_at"],
+      "$comment": "status = fulfilled exige fulfilled_at (CHECK em data_subject_request). due_at >= requested_at é verificado no Zod e no DDL.",
+      "allOf": [
+        { "if": { "required": ["status"], "properties": { "status": { "const": "fulfilled" } } }, "then": { "required": ["fulfilled_at"], "properties": { "fulfilled_at": { "type": "string" } } } }
+      ],
       "properties": {
         "id": { "type": "string", "format": "uuid" },
         "tenant_id": { "type": "string", "format": "uuid" },
@@ -794,35 +816,67 @@
         "code": { "type": "string", "minLength": 1 }, "name": { "type": "string", "minLength": 1 }, "description": { "type": "string", "minLength": 1 },
         "data_categories": { "type": "array", "minItems": 1, "items": { "type": "string" } },
         "retention_policy_id": { "type": ["string","null"], "format": "uuid" }, "owner_role": { "type": "string", "minLength": 1 },
+        "owner_user_id": { "type": ["string","null"], "format": "uuid", "description": "Usuário responsável (opcional; owner_role é o papel normativo)." },
+        "compatible_with_original_purpose": { "type": "boolean", "default": false, "description": "Finalidade compatível com a coleta original (LGPD art. 6º, I)." },
         "active": { "type": "boolean" }, "created_at": { "type": "string", "format": "date-time" }, "updated_at": { "type": "string", "format": "date-time" }
       }
     },
     "LegalBasisAssessment": {
       "type": "object", "additionalProperties": false,
       "required": ["id","tenant_id","processing_purpose_id","legal_basis","status","rationale","safeguards","assessed_by","assessed_at","updated_at"],
+      "$comment": "legitimate_interest exige balancing_test_ref (LIA); revoked_at só existe com status = revoked. Espelha os CHECKs de legal_basis_assessment.",
+      "allOf": [
+        { "if": { "required": ["legal_basis"], "properties": { "legal_basis": { "const": "legitimate_interest" } } }, "then": { "required": ["balancing_test_ref"], "properties": { "balancing_test_ref": { "type": "string" } } } },
+        { "if": { "required": ["revoked_at"], "properties": { "revoked_at": { "type": "string" } } }, "then": { "properties": { "status": { "const": "revoked" } } } }
+      ],
       "properties": {
         "id": { "type": "string", "format": "uuid" }, "tenant_id": { "type": "string", "format": "uuid" }, "processing_purpose_id": { "type": "string", "format": "uuid" },
         "legal_basis": { "$ref": "#/$defs/LegalBasisType" }, "status": { "$ref": "#/$defs/AssessmentStatus" }, "rationale": { "type": "string", "minLength": 1 },
         "safeguards": { "type": "array", "items": { "type": "string" } }, "evidence_ref": { "type": ["string","null"] }, "assessed_by": { "type": "string", "minLength": 1 },
-        "assessed_at": { "type": "string", "format": "date-time" }, "expires_at": { "type": ["string","null"], "format": "date-time" }, "updated_at": { "type": "string", "format": "date-time" }
+        "balancing_test_ref": { "type": ["string","null"], "minLength": 1, "description": "Teste de balanceamento (LIA); obrigatório para legitimate_interest." },
+        "transparency_notice_ref": { "type": ["string","null"] },
+        "approved_by": { "type": ["string","null"], "description": "Segunda assinatura opcional; assessed_by é o responsável normativo." },
+        "assessed_at": { "type": "string", "format": "date-time" }, "expires_at": { "type": ["string","null"], "format": "date-time" },
+        "revoked_at": { "type": ["string","null"], "format": "date-time" },
+        "created_at": { "type": "string", "format": "date-time" }, "updated_at": { "type": "string", "format": "date-time" }
       }
     },
     "PartnerRelationship": {
       "type": "object", "additionalProperties": false,
-      "required": ["id","tenant_id","partner_organization_id","role","contract_ref","dpa_ref","valid_from","active","created_at","updated_at"],
+      "required": ["id","tenant_id","partner_organization_id","role","contract_ref","dpa_ref","valid_from","dsar_contact_ref","active","created_at","updated_at"],
       "properties": {
         "id": { "type": "string", "format": "uuid" }, "tenant_id": { "type": "string", "format": "uuid" }, "partner_organization_id": { "type": "string", "format": "uuid" },
         "role": { "$ref": "#/$defs/PartnerRole" }, "contract_ref": { "type": "string", "minLength": 1 }, "dpa_ref": { "type": "string", "minLength": 1 },
-        "valid_from": { "type": "string", "format": "date" }, "valid_until": { "type": ["string","null"], "format": "date" }, "dsar_contact_ref": { "type": ["string","null"] },
+        "valid_from": { "type": "string", "format": "date" }, "valid_until": { "type": ["string","null"], "format": "date" },
+        "dsar_contact_ref": { "type": "string", "minLength": 1, "description": "Canal do parceiro para propagação de DSAR; obrigatório (NOT NULL no DDL)." },
+        "retention_period_days": { "type": ["integer","null"], "minimum": 0, "description": "Prazo contratual de retenção no parceiro, em dias." },
         "active": { "type": "boolean" }, "created_at": { "type": "string", "format": "date-time" }, "updated_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "FieldAllowlistItem": {
+      "type": "object", "additionalProperties": false,
+      "required": ["field_path"],
+      "properties": {
+        "field_path": { "type": "string", "minLength": 1 },
+        "required": { "type": "boolean", "default": false },
+        "transformation": { "anyOf": [ { "$ref": "#/$defs/AllowlistTransformation" }, { "type": "null" } ] },
+        "justification": { "type": ["string","null"] }
       }
     },
     "FieldAllowlist": {
       "type": "object", "additionalProperties": false,
       "required": ["id","partner_relationship_id","processing_purpose_id","version","allowed_fields","status","effective_from","created_at","updated_at"],
+      "$comment": "Uma versão de allowlist. No DDL: field_allowlist (id lógico) + field_allowlist_version (version -> version_number) + field_allowlist_item (items). status = active exige approved_by e approved_at.",
+      "allOf": [
+        { "if": { "required": ["status"], "properties": { "status": { "const": "active" } } }, "then": { "required": ["approved_by","approved_at"], "properties": { "approved_by": { "type": "string" }, "approved_at": { "type": "string" } } } }
+      ],
       "properties": {
         "id": { "type": "string", "format": "uuid" }, "partner_relationship_id": { "type": "string", "format": "uuid" }, "processing_purpose_id": { "type": "string", "format": "uuid" },
+        "tenant_id": { "type": "string", "format": "uuid", "description": "Opcional no contrato; o DDL deriva do partner_relationship quando ausente." },
+        "name": { "type": "string", "minLength": 1, "default": "default" },
+        "legal_basis_assessment_id": { "type": ["string","null"], "format": "uuid", "description": "Avaliação que fundamenta esta versão; quando presente, SharingEvent deve citar a mesma." },
         "version": { "type": "integer", "minimum": 1 }, "allowed_fields": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }, "status": { "$ref": "#/$defs/AllowlistStatus" },
+        "items": { "type": "array", "items": { "$ref": "#/$defs/FieldAllowlistItem" }, "description": "Detalhe opcional por campo; cada field_path deve constar de allowed_fields." },
         "approved_by": { "type": ["string","null"] }, "approved_at": { "type": ["string","null"], "format": "date-time" }, "effective_from": { "type": "string", "format": "date-time" },
         "effective_until": { "type": ["string","null"], "format": "date-time" }, "created_at": { "type": "string", "format": "date-time" }, "updated_at": { "type": "string", "format": "date-time" }
       }
@@ -830,22 +884,37 @@
     "SharingEvent": {
       "type": "object", "additionalProperties": false,
       "required": ["id","tenant_id","partner_relationship_id","processing_purpose_id","legal_basis_assessment_id","field_allowlist_id","field_allowlist_version","shared_fields","record_count","payload_digest","status","correlation_id","occurred_at"],
+      "$comment": "status = failed exige failure_code. (tenant_id, correlation_id) é único (409 na API). O DDL valida vínculo de tenant, allowlist ativa/vigente e shared_fields ⊆ allowlist.",
+      "allOf": [
+        { "if": { "required": ["status"], "properties": { "status": { "const": "failed" } } }, "then": { "required": ["failure_code"], "properties": { "failure_code": { "type": "string" } } } }
+      ],
       "properties": {
         "id": { "type": "string", "format": "uuid" }, "tenant_id": { "type": "string", "format": "uuid" }, "partner_relationship_id": { "type": "string", "format": "uuid" },
         "processing_purpose_id": { "type": "string", "format": "uuid" }, "legal_basis_assessment_id": { "type": "string", "format": "uuid" }, "field_allowlist_id": { "type": "string", "format": "uuid" },
         "field_allowlist_version": { "type": "integer", "minimum": 1 }, "shared_fields": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
         "record_count": { "type": "integer", "minimum": 0 }, "payload_digest": { "type": "string", "minLength": 1 }, "status": { "$ref": "#/$defs/SharingEventStatus" },
+        "direction": { "$ref": "#/$defs/SharingDirection", "default": "hub_to_spoke" },
+        "subject_ref_hash": { "type": ["string","null"], "minLength": 1, "description": "Hash do titular quando o evento é individual; nulo em lotes." },
         "correlation_id": { "type": "string", "minLength": 1 }, "occurred_at": { "type": "string", "format": "date-time" }, "failure_code": { "type": ["string","null"] }
       }
     },
     "DSARPropagation": {
       "type": "object", "additionalProperties": false,
       "required": ["id","data_subject_request_id","partner_relationship_id","status","action","due_at","updated_at"],
+      "$comment": "Cada status terminal exige o seu carimbo (espelha os CHECKs de dsar_propagation).",
+      "allOf": [
+        { "if": { "required": ["status"], "properties": { "status": { "const": "sent" } } }, "then": { "required": ["sent_at"], "properties": { "sent_at": { "type": "string" } } } },
+        { "if": { "required": ["status"], "properties": { "status": { "const": "acknowledged" } } }, "then": { "required": ["acknowledged_at"], "properties": { "acknowledged_at": { "type": "string" } } } },
+        { "if": { "required": ["status"], "properties": { "status": { "const": "fulfilled" } } }, "then": { "required": ["fulfilled_at"], "properties": { "fulfilled_at": { "type": "string" } } } },
+        { "if": { "required": ["status"], "properties": { "status": { "const": "failed" } } }, "then": { "required": ["failure_code"], "properties": { "failure_code": { "type": "string" } } } }
+      ],
       "properties": {
         "id": { "type": "string", "format": "uuid" }, "data_subject_request_id": { "type": "string", "format": "uuid" }, "partner_relationship_id": { "type": "string", "format": "uuid" },
+        "sharing_event_id": { "type": ["string","null"], "format": "uuid", "description": "Compartilhamento de origem que motivou a propagação, quando conhecido." },
         "status": { "$ref": "#/$defs/DSARPropagationStatus" }, "action": { "$ref": "#/$defs/RetentionAction" }, "sent_at": { "type": ["string","null"], "format": "date-time" },
         "acknowledged_at": { "type": ["string","null"], "format": "date-time" }, "fulfilled_at": { "type": ["string","null"], "format": "date-time" }, "due_at": { "type": "string", "format": "date-time" },
-        "evidence_ref": { "type": ["string","null"] }, "failure_code": { "type": ["string","null"] }, "updated_at": { "type": "string", "format": "date-time" }
+        "evidence_ref": { "type": ["string","null"] }, "external_reference": { "type": ["string","null"], "description": "Protocolo do parceiro." }, "failure_code": { "type": ["string","null"] },
+        "created_at": { "type": "string", "format": "date-time" }, "updated_at": { "type": "string", "format": "date-time" }
       }
     },
     "AutomatedDecisionRecord": {
@@ -862,12 +931,18 @@
     "LegacyImportQualification": {
       "type": "object", "additionalProperties": false,
       "required": ["id","tenant_id","import_batch_id","processing_purpose_id","legal_basis_assessment_id","origin_verified","purpose_compatible","suppression_applied","wave_number","record_count","status","assessed_by","assessed_at","updated_at"],
+      "$comment": "status = approved exige origem verificada, finalidade compatível e supressão aplicada (espelha o CHECK de legacy_import_qualification).",
+      "allOf": [
+        { "if": { "required": ["status"], "properties": { "status": { "const": "approved" } } }, "then": { "properties": { "origin_verified": { "const": true }, "purpose_compatible": { "const": true }, "suppression_applied": { "const": true } } } }
+      ],
       "properties": {
         "id": { "type": "string", "format": "uuid" }, "tenant_id": { "type": "string", "format": "uuid" }, "import_batch_id": { "type": "string", "format": "uuid" },
         "processing_purpose_id": { "type": "string", "format": "uuid" }, "legal_basis_assessment_id": { "type": "string", "format": "uuid" }, "origin_verified": { "type": "boolean" },
         "purpose_compatible": { "type": "boolean" }, "suppression_applied": { "type": "boolean" }, "wave_number": { "type": "integer", "minimum": 1 }, "record_count": { "type": "integer", "minimum": 0 },
+        "qualified_rows": { "type": "integer", "minimum": 0, "default": 0 }, "rejected_rows": { "type": "integer", "minimum": 0, "default": 0 },
         "status": { "$ref": "#/$defs/LegacyQualificationStatus" }, "evidence_ref": { "type": ["string","null"] }, "assessed_by": { "type": "string", "minLength": 1 },
-        "assessed_at": { "type": "string", "format": "date-time" }, "updated_at": { "type": "string", "format": "date-time" }
+        "approved_by": { "type": ["string","null"] }, "approved_at": { "type": ["string","null"], "format": "date-time" }, "notes": { "type": ["string","null"] },
+        "assessed_at": { "type": "string", "format": "date-time" }, "created_at": { "type": "string", "format": "date-time" }, "updated_at": { "type": "string", "format": "date-time" }
       }
     },
 
@@ -896,11 +971,70 @@
         "city": { "type": ["string","null"] },
         "state": { "type": ["string","null"], "minLength": 2, "maxLength": 2 },
         "zone": { "type": ["string","null"] },
-        "centroid_lat": { "type": ["number","null"] },
-        "centroid_lng": { "type": ["number","null"] },
+        "centroid_lat": { "type": ["number","null"], "minimum": -90, "maximum": 90 },
+        "centroid_lng": { "type": ["number","null"], "minimum": -180, "maximum": 180 },
         "polygon": { "description": "GeoJSON Polygon", "type": ["object","null"] },
         "demand_index": { "type": ["number","null"] },
         "avg_price_m2": { "$ref": "#/$defs/Money" }
+      }
+    },
+
+    "PropertyPublic": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Linha do limite público minimizado property_public (db/schema.sql). Mesmas 24 colunas, mesma semântica de mascaramento: preço nulo quando price_display != visible; geografia nula quando address_display = hidden; building_name nulo quando address_display != full; coordenadas com no máximo 2 casas decimais.",
+      "required": ["id","code","transaction_type","property_status","availability","asking_price_amount","asking_price_currency","property_type","usable_area_m2","total_area_m2","bedrooms","suites","bathrooms","parking_spaces","sun_orientation","view_type","city","state","neighborhood_id","latitude_approx","longitude_approx","building_name","amenities","updated_at"],
+      "properties": {
+        "id": { "type": "string", "format": "uuid" },
+        "code": { "type": ["string","null"] },
+        "transaction_type": { "$ref": "#/$defs/TransactionType" },
+        "property_status": { "$ref": "#/$defs/PropertyStatus" },
+        "availability": { "anyOf": [ { "$ref": "#/$defs/Availability" }, { "type": "null" } ] },
+        "asking_price_amount": { "type": ["integer","null"], "minimum": 0, "maximum": 9007199254740991, "description": "Centavos; nulo quando price_display != visible." },
+        "asking_price_currency": { "anyOf": [ { "$ref": "#/$defs/Currency" }, { "type": "null" } ] },
+        "property_type": { "$ref": "#/$defs/PropertyType" },
+        "usable_area_m2": { "type": ["number","null"], "minimum": 0 },
+        "total_area_m2": { "type": ["number","null"], "minimum": 0 },
+        "bedrooms": { "type": ["integer","null"], "minimum": 0 },
+        "suites": { "type": ["integer","null"], "minimum": 0 },
+        "bathrooms": { "type": ["integer","null"], "minimum": 0 },
+        "parking_spaces": { "type": ["integer","null"], "minimum": 0 },
+        "sun_orientation": { "anyOf": [ { "$ref": "#/$defs/SunOrientation" }, { "type": "null" } ] },
+        "view_type": { "type": ["string","null"] },
+        "city": { "type": ["string","null"] },
+        "state": { "type": ["string","null"], "minLength": 2, "maxLength": 2 },
+        "neighborhood_id": { "type": ["string","null"], "format": "uuid" },
+        "latitude_approx": { "type": ["number","null"], "minimum": -90, "maximum": 90, "description": "Arredondada a 2 casas decimais (~1 km)." },
+        "longitude_approx": { "type": ["number","null"], "minimum": -180, "maximum": 180, "description": "Arredondada a 2 casas decimais (~1 km)." },
+        "building_name": { "type": ["string","null"] },
+        "amenities": { "type": ["array","null"], "items": { "type": "string" } },
+        "updated_at": { "type": "string", "format": "date-time" }
+      }
+    },
+
+    "UnitPublic": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Projeção pública minimizada de Unit: sem matrícula, chaves de dedupe, endereço de rua/número, torre/andar/número da unidade ou coordenadas exatas.",
+      "required": ["id","property_type"],
+      "properties": {
+        "id": { "type": "string", "format": "uuid" },
+        "property_type": { "$ref": "#/$defs/PropertyType" },
+        "usable_area_m2": { "type": ["number","null"], "minimum": 0 },
+        "total_area_m2": { "type": ["number","null"], "minimum": 0 },
+        "lot_area_m2": { "type": ["number","null"], "minimum": 0 },
+        "bedrooms": { "type": ["integer","null"], "minimum": 0 },
+        "suites": { "type": ["integer","null"], "minimum": 0 },
+        "bathrooms": { "type": ["integer","null"], "minimum": 0 },
+        "parking_spaces": { "type": ["integer","null"], "minimum": 0 },
+        "sun_orientation": { "anyOf": [ { "$ref": "#/$defs/SunOrientation" }, { "type": "null" } ] },
+        "view_type": { "type": ["string","null"] },
+        "features": { "type": "array", "items": { "type": "string" } },
+        "city": { "type": ["string","null"] },
+        "state": { "type": ["string","null"], "minLength": 2, "maxLength": 2 },
+        "neighborhood_id": { "type": ["string","null"], "format": "uuid" },
+        "latitude_approx": { "type": ["number","null"], "minimum": -90, "maximum": 90 },
+        "longitude_approx": { "type": ["number","null"], "minimum": -180, "maximum": 180 }
       }
     },
 
@@ -917,8 +1051,8 @@
         "city": { "type": ["string","null"] },
         "state": { "type": ["string","null"], "minLength": 2, "maxLength": 2 },
         "zone": { "type": ["string","null"] },
-        "centroid_lat": { "type": ["number","null"] },
-        "centroid_lng": { "type": ["number","null"] },
+        "centroid_lat": { "type": ["number","null"], "minimum": -90, "maximum": 90 },
+        "centroid_lng": { "type": ["number","null"], "minimum": -180, "maximum": 180 },
         "polygon": { "description": "GeoJSON Polygon", "type": ["object","null"] },
         "demand_index": { "type": ["number","null"] },
         "avg_price_m2": { "$ref": "#/$defs/Money" }

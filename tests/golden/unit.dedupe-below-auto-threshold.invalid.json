@@ -1,0 +1,17 @@
+{
+  "id": "unit-dedupe-below-auto-threshold",
+  "entity_level": "unit",
+  "candidate_a": "3f1c9a02-5e44-4b7c-9d18-2a6b8e0f1c33",
+  "candidate_b": "a1b2c3d4-0003-4a5b-8c6d-000000000003",
+  "score": 0.94,
+  "matched_features": ["normalized_address_key", "usable_area_m2", "floor"],
+  "missing_features": ["matricula"],
+  "decision": "auto_matched",
+  "thresholds": {
+    "auto_matched": 0.95,
+    "manual_review_min": 0.75
+  },
+  "expected_result": "invalid",
+  "expected_error": "falls in the needs_review band",
+  "reason": "A score just below 0.95 must go to manual review; auto-merging it violates the normative band (false merges cost more than temporary duplicates)."
+}
