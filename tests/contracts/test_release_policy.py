@@ -198,7 +198,15 @@ def test_each_approval_in_the_chain_is_required(phase: str, missing_gate: str, t
 
 @pytest.mark.parametrize(
     ("phase", "gate"),
-    [("rfc_accepted", "rfc"), ("rc", "rc"), ("final", "rc"), ("final", "final")],
+    [
+        ("rfc_accepted", "rfc"),
+        ("legal_approved", "rfc"),
+        ("rc", "rfc"),
+        ("final", "rfc"),
+        ("rc", "rc"),
+        ("final", "rc"),
+        ("final", "final"),
+    ],
 )
 @pytest.mark.parametrize("reference", [None, "", "   "])
 def test_review_reference_must_belong_to_the_required_gate(

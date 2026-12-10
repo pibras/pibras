@@ -21,7 +21,7 @@
 | | Plan prose (locked, line 62) | Executable contract (authoritative) |
 |---|---|---|
 | Requirement | Two maintainer approvals | At least **one** rfc-gate approval (`minContains: 1` in `schema/release-policy.schema.json`) |
-| Reviewability | Implicit in headcount | The approval must carry a non-empty immutable `review_reference`, enforced in code by `scripts/validate_release_policy.py` and pinned by `tests/contracts/test_release_policy.py` |
+| Reviewability | Implicit in headcount | The approval must carry a `review_reference`: the JSON Schema itself (`schema/release-policy.schema.json`) requires the field to be present on the rfc-gate record and non-blank (`minLength: 1` plus a non-whitespace `pattern`); `scripts/validate_release_policy.py` applies that schema, and `tests/contracts/test_release_policy.py` pins the behaviour. Neither the schema nor the CLI authenticates that the reference is actually immutable or resolvable — that remains a reviewer judgement |
 
 ### Rationale
 
