@@ -118,8 +118,7 @@ class TestRfcAcceptedRequiresApprovalWithReference:
         assert errors(policy), "an empty reference is not an immutable reference"
 
     def test_validator_rejects_approval_without_reference(self, tmp_path) -> None:
-        # The schema catches the missing key; the validator's own presence
-        # check is exercised through its CLI for defense in depth.
+        # The CLI must enforce the same gate as standalone schema validation.
         without_reference = rfc_approval("alice")
         del without_reference["review_reference"]
         policy = base_policy("rfc_accepted", [identity_approval(), without_reference])
@@ -155,11 +154,63 @@ class TestIdentityPhaseUnchanged:
         assert errors(policy) == []
 
 
-@pytest.mark.parametrize("phase", ["legal_approved", "rc", "final"])
-def test_later_phases_inherit_rfc_gate_requirements(phase: str) -> None:
-    """Phases beyond rfc_accepted inherit its requirements."""
-    complete = base_policy(phase, [identity_approval(), rfc_approval("alice")])
-    missing_reference = rfc_approval("alice")
-    del missing_reference["review_reference"]
-    incomplete = base_policy(phase, [identity_approval(), missing_reference])
-    assert len(errors(incomplete)) > len(errors(complete))
+# The documented phase order defines which approvals a release must retain.
+PHASE_GATES = [
+    ("identity", "identity"),
+    ("rfc_accepted", "rfc"),
+    ("legal_approved", "legal"),
+    ("rc", "rc"),
+    ("final", "final"),
+]
+
+
+def approvals_through(phase: str) -> list[dict]:
+    approvals = []
+    for phase_name, gate in PHASE_GATES:
+        approvals.append({
+            "gate": gate,
+            "approver": "Ronaldo",
+            "date": "2026-08-23",
+            "review_reference": "https://github.com/pibras/pibras/pull/7#pullrequestreview-1",
+        })
+        if phase_name == phase:
+            return approvals
+    raise ValueError(phase)
+
+
+@pytest.mark.parametrize("phase", [phase for phase, _ in PHASE_GATES])
+def test_complete_approval_chain_is_accepted(phase: str, tmp_path: Path) -> None:
+    policy = base_policy(phase, approvals_through(phase))
+    assert errors(policy) == []
+    assert run_validator(policy, tmp_path) == 0
+
+
+@pytest.mark.parametrize(
+    ("phase", "missing_gate"),
+    [(phase, gate) for phase, _ in PHASE_GATES for gate in (a["gate"] for a in approvals_through(phase))],
+)
+def test_each_approval_in_the_chain_is_required(phase: str, missing_gate: str, tmp_path: Path) -> None:
+    approvals = [a for a in approvals_through(phase) if a["gate"] != missing_gate]
+    policy = base_policy(phase, approvals)
+    assert errors(policy), f"{phase} must reject missing {missing_gate} approval"
+    assert run_validator(policy, tmp_path) == 1
+
+
+@pytest.mark.parametrize(
+    ("phase", "gate"),
+    [("rfc_accepted", "rfc"), ("rc", "rc"), ("final", "rc"), ("final", "final")],
+)
+@pytest.mark.parametrize("reference", [None, "", "   "])
+def test_review_reference_must_belong_to_the_required_gate(
+    phase: str, gate: str, reference: str | None, tmp_path: Path,
+) -> None:
+    approvals = approvals_through(phase)
+    for approval in approvals:
+        if approval["gate"] == gate:
+            if reference is None:
+                del approval["review_reference"]
+            else:
+                approval["review_reference"] = reference
+    policy = base_policy(phase, approvals)
+    assert errors(policy), f"{gate} must have its own nonblank review_reference"
+    assert run_validator(policy, tmp_path) == 1
