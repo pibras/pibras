@@ -34,6 +34,23 @@ Um draft só vira padrão aceito quando todos os itens abaixo existem:
 10. OpenAPI validado quando a mudança afetar superfície de API.
 ```
 
+### Aprovações para promover a distribuição
+
+O [schema da política de release](../schema/release-policy.schema.json) exige
+que cada fase mantenha as aprovações anteriores:
+
+| Fase | Aprovações mínimas |
+|---|---|
+| `identity` | `identity` |
+| `rfc_accepted` | `identity`, `rfc` |
+| `legal_approved` | `identity`, `rfc`, `legal` |
+| `rc` | `identity`, `rfc`, `legal`, `rc` |
+| `final` | `identity`, `rfc`, `legal`, `rc`, `final` |
+
+As aprovações de `rfc`, `rc` e `final` precisam registrar seu próprio
+`review_reference` não vazio. O validador verifica a estrutura do registro,
+não autentica a referência e não autoriza assinatura, tag ou publicação.
+
 ## Política de compatibilidade
 
 Durante a janela v0.1.0 -> v0.2:

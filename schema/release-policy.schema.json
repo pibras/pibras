@@ -86,7 +86,8 @@
           "review_reference": {
             "type": "string",
             "minLength": 1,
-            "description": "Referência imutável de revisão (URL de PR, commit ou ata)."
+            "description": "Referência imutável de revisão (URL de PR, commit ou ata).",
+            "pattern": "\\S"
           }
         }
       }
@@ -150,7 +151,11 @@
       "if": {
         "properties": {
           "phase": {
-            "const": "legal_approved"
+            "enum": [
+              "legal_approved",
+              "rc",
+              "final"
+            ]
           }
         }
       },
@@ -176,7 +181,10 @@
       "if": {
         "properties": {
           "phase": {
-            "const": "rc"
+            "enum": [
+              "rc",
+              "final"
+            ]
           }
         }
       },
@@ -191,7 +199,8 @@
                 }
               },
               "required": [
-                "gate"
+                "gate",
+                "review_reference"
               ]
             }
           }
@@ -217,7 +226,8 @@
                 }
               },
               "required": [
-                "gate"
+                "gate",
+                "review_reference"
               ]
             }
           }
