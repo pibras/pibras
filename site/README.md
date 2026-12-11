@@ -26,10 +26,20 @@ curl -fsS http://127.0.0.1:8765/schema/mbras.schema.json -o "$SCHEMA"
 shasum -a 256 "$SCHEMA"
 ```
 
-Somente a saída do construtor deve ser usada como raiz do futuro
-deploy do GitHub Pages, não o checkout. Não há workflow de deploy
-neste preparo. Mediante autorização separada, preparar a publicação
-do artefato estático, verificar e vincular `pibras.ibvi.ai`, atualizar
-somente o CNAME desse subdomínio, verificar o certificado e depois
-exigir HTTPS. O aceite público deve confirmar HTTP 200 nas duas
-rotas com validação TLS e os mesmos bytes no schema.
+## Deploy manual (não executado neste preparo)
+
+O [workflow do Pages](../.github/workflows/pages.yml) aceita somente execução
+manual na `main` de `pibras/pibras`. Por padrão (`deploy: false`), ele
+constrói e carrega o artefato no Actions, sem executar o job de deploy.
+Somente a saída do construtor é empacotada, não o checkout.
+
+Antes de qualquer deploy, é necessário autorizar separadamente a ativação do
+Pages e selecionar GitHub Actions como fonte. Configure o ambiente
+`github-pages` para aceitar a `main` e, quando disponível, exigir revisão
+do mantenedor. Somente após autorização explícita execute o workflow com
+`deploy: true`. O workflow não ativa o Pages, nem altera DNS ou certificados.
+
+A etapa de domínio é separada: verificar e vincular `pibras.ibvi.ai`,
+atualizar somente o CNAME desse subdomínio, verificar o certificado e depois
+exigir HTTPS. O aceite público deve confirmar HTTP 200 nas duas rotas com
+validação TLS e os mesmos bytes no schema.
