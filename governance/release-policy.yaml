@@ -1,6 +1,6 @@
 # PIBRAS release policy — validated against schema/release-policy.schema.json
 policy_version: "0.1.0"
-phase: rc
+phase: final
 identity:
   neutral_org: pibras
   canonical_host: pibras.ibvi.ai
@@ -29,3 +29,8 @@ approvals:
     date: "2026-12-11"
     review_reference: "https://github.com/pibras/pibras/pull/11#issuecomment-7626669784"
     evidence: "Pedido de preparar a promoção da v0.2.0 a RC, com revalidação da CI e do ZIP no commit da proposta. Referência de revisão: candidata integrada em c172550d7efda7b614323c5b48ce921d70deef64. Sem aceite final ou autorização para assinar, criar tag ou publicar."
+  - gate: final
+    approver: Ronaldo
+    date: "2026-12-11"
+    review_reference: "https://github.com/pibras/pibras/pull/14#issuecomment-7627226594"
+    evidence: "Pedido de preparar a proposta de promoção final da v0.2.0, com revalidação da CI e do ZIP no novo commit. Referência de revisão: RC integrada em 2ca0e47d0af740e14a4638294228f91da4025999. Registro proposto no PR, sujeito a revisão e autorização de merge. Não autoriza assinatura, tag ou publicação."
