@@ -25,7 +25,11 @@ def main():
     schema = json.loads(pathlib.Path("schema/release-policy.schema.json").read_text())
     if jsonschema is None:
         raise SystemExit("jsonschema required (uv run --with pyyaml --with jsonschema)")
-    v = jsonschema.Draft202012Validator(schema)
+    # Without a format checker, "format" is an annotation only and invalid
+    # calendar dates like 2026-99-99 would pass the approval date check.
+    v = jsonschema.Draft202012Validator(
+        schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
+    )
     errors = sorted(v.iter_errors(doc), key=lambda e: list(e.path))
 
     if errors:
