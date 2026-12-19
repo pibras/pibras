@@ -1,0 +1,47 @@
+# CODEOWNERS do PIBRAS
+#
+# TRANSPARÊNCIA SOBRE ESTE ARQUIVO (leia antes de confiar nele)
+#
+# - O handle `@pibras/maintainers` abaixo é o alvo declarado para a equipe de
+#   mantenedores da organização `pibras` no GitHub. NÃO foi verificado, a partir
+#   do repositório, que essa equipe exista nem que tenha permissão de escrita.
+#   Enquanto o handle não resolver para uma equipe real, o GitHub ignora a
+#   regra e nenhuma revisão é solicitada automaticamente.
+# - Hoje há UM único mantenedor ativo (MAINTAINERS.md), identificado ali apenas
+#   pelo primeiro nome. A equipe `@pibras/maintainers` deve conter esse
+#   mantenedor e, na transição exigida antes da v1.0.0, pelo menos dois
+#   mantenedores independentes. Quando o handle individual do mantenedor for
+#   registrado em MAINTAINERS.md, ele deve ser acrescentado a este arquivo.
+# - CODEOWNERS só obriga revisão se a proteção de branch "Require review from
+#   Code Owners" estiver ligada. Essa configuração vive no GitHub e não pode ser
+#   verificada pelo conteúdo do repositório. Por isso este arquivo indica quem
+#   é consultado, não garante aprovação independente.
+#
+# Sintaxe: o último padrão que casa vence. Todos os caminhos abaixo têm o mesmo
+# dono, e a separação existe para que a divisão de responsabilidade futura seja
+# uma mudança de uma linha.
+
+# Padrão: tudo
+*                               @pibras/maintainers
+
+# Norma, governança e licenças
+/docs/PIBRAS-STANDARD-v0.2.md   @pibras/maintainers
+/docs/rfcs/                     @pibras/maintainers
+/RFC_PROCESS.md                 @pibras/maintainers
+/GOVERNANCE.md                  @pibras/maintainers
+/MAINTAINERS.md                 @pibras/maintainers
+/governance/                    @pibras/maintainers
+/LICENSE*                       @pibras/maintainers
+/NOTICE                         @pibras/maintainers
+/licenses/                      @pibras/maintainers
+
+# Contratos executáveis
+/schema/                        @pibras/maintainers
+/types/                         @pibras/maintainers
+/db/                            @pibras/maintainers
+/openapi.yaml                   @pibras/maintainers
+
+# CI, scripts e segurança
+/.github/                       @pibras/maintainers
+/scripts/                       @pibras/maintainers
+/SECURITY.md                    @pibras/maintainers
