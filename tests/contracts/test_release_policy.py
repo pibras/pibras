@@ -31,7 +31,9 @@ def schema() -> dict:
 
 
 def validator() -> Draft202012Validator:
-    return Draft202012Validator(schema())
+    return Draft202012Validator(
+        schema(), format_checker=Draft202012Validator.FORMAT_CHECKER
+    )
 
 
 def identity_approval() -> dict:
@@ -222,3 +224,21 @@ def test_review_reference_must_belong_to_the_required_gate(
     policy = base_policy(phase, approvals)
     assert errors(policy), f"{gate} must have its own nonblank review_reference"
     assert run_validator(policy, tmp_path) == 1
+
+
+@pytest.mark.parametrize("bad_date", ["2026-99-99", "2026-13-01", "2026-00-10", "2026-02-30", "2026-02-29"])
+def test_invalid_calendar_approval_date_is_rejected(bad_date: str, tmp_path: Path) -> None:
+    approval = identity_approval()
+    approval["date"] = bad_date
+    policy = base_policy("identity", [approval])
+    assert errors(policy), f"invalid calendar date {bad_date} must fail schema format check"
+    assert run_validator(policy, tmp_path) == 1
+
+
+@pytest.mark.parametrize("good_date", ["2026-07-10", "2024-02-29"])
+def test_valid_calendar_approval_date_is_accepted(good_date: str, tmp_path: Path) -> None:
+    approval = identity_approval()
+    approval["date"] = good_date
+    policy = base_policy("identity", [approval])
+    assert errors(policy) == []
+    assert run_validator(policy, tmp_path) == 0
